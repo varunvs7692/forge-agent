@@ -8,7 +8,11 @@ import pytest
 
 from forge_agent.agents.orchestrator import run_benchmark_task
 from forge_agent.core.models import AgentMode, LLMMessage, RetrievalMode
+<<<<<<< HEAD
 from forge_agent.evals.swebench import evaluate_swebench_localization, fetch_swebench_lite
+=======
+from forge_agent.evals.swebench import fetch_swebench_lite
+>>>>>>> 26d787dbd2b52f2b9caf41eabf878fc3c6eeaf3f
 from forge_agent.evals.tasks import get_builtin_tasks
 from forge_agent.providers.hf_provider import LocalTransformersProvider
 from forge_agent.retrieval.hybrid_retriever import HybridCodeRetriever
@@ -60,6 +64,7 @@ def test_live_swebench_lite_fetch(tmp_path: Path) -> None:
     assert len(tasks) == 3
     assert tasks[0].difficulty == "swebench"
     assert len(tasks[0].description) > 20
+<<<<<<< HEAD
 
 
 def test_real_cloned_swebench_localization() -> None:
@@ -71,3 +76,5 @@ def test_real_cloned_swebench_localization() -> None:
     assert len(rows) == 2
     assert rows[0].mean_repo_files >= 50
     assert rows[1].recall_at_5 >= 0.5
+=======
+>>>>>>> 26d787dbd2b52f2b9caf41eabf878fc3c6eeaf3f

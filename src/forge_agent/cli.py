@@ -21,11 +21,15 @@ from forge_agent.core.models import AgentMode, ApprovalDecision, ApprovalRequest
 from forge_agent.evals.retrieval_eval import evaluate_code_retrieval
 from forge_agent.evals.runner import evaluate_suite, render_ablation_markdown, run_ablation_study
 from forge_agent.evals.security_eval import run_security_eval
+<<<<<<< HEAD
 from forge_agent.evals.swebench import (
     evaluate_swebench_localization,
     fetch_swebench_lite,
     load_swebench_jsonl,
 )
+=======
+from forge_agent.evals.swebench import fetch_swebench_lite, load_swebench_jsonl
+>>>>>>> 26d787dbd2b52f2b9caf41eabf878fc3c6eeaf3f
 from forge_agent.evals.tasks import get_builtin_tasks
 from forge_agent.observability.store import TelemetryStore
 from forge_agent.retrieval.treesitter_map import build_polyglot_pagerank_map
@@ -327,6 +331,7 @@ def swebench_lite_cmd(
         console.print(f"[cyan]{t.task_id}[/cyan] ({t.category}): {t.title}")
 
 
+<<<<<<< HEAD
 @app.command("swebench-localize")
 def swebench_localize_cmd(
     limit: Annotated[int, typer.Option(help="Real cloned SWE-bench_Lite issues.")] = 6,
@@ -342,6 +347,8 @@ def swebench_localize_cmd(
         )
 
 
+=======
+>>>>>>> 26d787dbd2b52f2b9caf41eabf878fc3c6eeaf3f
 @app.command()
 def mcp() -> None:
     """Start Forge Agent as a Model Context Protocol (MCP) stdio server."""

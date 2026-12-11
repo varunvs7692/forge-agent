@@ -28,7 +28,11 @@ from forge_agent.core.models import (
     RunMetrics,
 )
 from forge_agent.evals.runner import render_ablation_markdown, run_ablation_study
+<<<<<<< HEAD
 from forge_agent.evals.swebench import evaluate_swebench_localization, fetch_swebench_lite
+=======
+from forge_agent.evals.swebench import fetch_swebench_lite
+>>>>>>> 26d787dbd2b52f2b9caf41eabf878fc3c6eeaf3f
 from forge_agent.evals.tasks import get_builtin_tasks
 from forge_agent.observability.store import TelemetryStore
 from forge_agent.retrieval.treesitter_map import build_polyglot_pagerank_map
@@ -322,6 +326,7 @@ def create_app(settings: ForgeSettings | None = None) -> FastAPI:
             ],
         }
 
+<<<<<<< HEAD
     @app.post("/api/swebench-localize")
     async def swebench_localize_endpoint(limit: int = 4) -> dict[str, Any]:
         rows = evaluate_swebench_localization(
@@ -330,4 +335,6 @@ def create_app(settings: ForgeSettings | None = None) -> FastAPI:
         )
         return {"summaries": [asdict(r) for r in rows]}
 
+=======
+>>>>>>> 26d787dbd2b52f2b9caf41eabf878fc3c6eeaf3f
     return app

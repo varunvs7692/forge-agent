@@ -111,6 +111,7 @@ def fetch_swebench_lite(
             row = item.get("row", {})
             fh.write(json.dumps(row) + "\n")
     return load_swebench_jsonl(target, limit=limit)
+<<<<<<< HEAD
 
 
 def extract_patch_files(patch_text: str) -> list[str]:
@@ -270,3 +271,5 @@ def evaluate_swebench_localization(
             )
         )
     return summaries
+=======
+>>>>>>> 26d787dbd2b52f2b9caf41eabf878fc3c6eeaf3f
