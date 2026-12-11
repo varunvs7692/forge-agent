@@ -5,7 +5,9 @@ from __future__ import annotations
 import math
 import re
 from collections import Counter
+from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 from pydantic import BaseModel, Field
@@ -14,9 +16,28 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 
 from forge_agent.core.models import RetrievalMode
 from forge_agent.retrieval.ast_map import IGNORED_DIRS, RepoMap, build_repo_map
+from forge_agent.retrieval.treesitter_map import PolyglotRepoMap, build_polyglot_pagerank_map
 
 _CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])")
 _TOKEN_RE = re.compile(r"[a-zA-Z0-9_]+")
+
+
+@lru_cache(maxsize=2)
+def _load_code_neural_models() -> tuple[Any, Any, Any, Any]:
+    import os
+
+    from transformers import AutoModel, AutoModelForSequenceClassification, AutoTokenizer
+
+    os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+    bi_tok = AutoTokenizer.from_pretrained("BAAI/bge-small-en-v1.5")
+    bi_mod: Any = AutoModel.from_pretrained("BAAI/bge-small-en-v1.5")
+    bi_mod.eval()
+    ce_tok = AutoTokenizer.from_pretrained("cross-encoder/ms-marco-MiniLM-L-6-v2")
+    ce_mod: Any = AutoModelForSequenceClassification.from_pretrained(
+        "cross-encoder/ms-marco-MiniLM-L-6-v2"
+    )
+    ce_mod.eval()
+    return bi_tok, bi_mod, ce_tok, ce_mod
 
 
 def tokenize_code(text: str) -> list[str]:
@@ -61,6 +82,7 @@ class HybridCodeRetriever:
     def __init__(self, workspace: Path, repo_map: RepoMap | None = None) -> None:
         self.workspace = workspace
         self.repo_map = repo_map or build_repo_map(workspace)
+        self.polyglot_map: PolyglotRepoMap = build_polyglot_pagerank_map(workspace)
         self.docs: list[_IndexedDoc] = []
         self._doc_freq: Counter[str] = Counter()
         self._avgdl: float = 1.0
@@ -70,7 +92,19 @@ class HybridCodeRetriever:
         self._build_index()
 
     def _build_index(self) -> None:
-        allowed_suffixes = {".py", ".md", ".toml", ".yaml", ".yml", ".json", ".sql"}
+        allowed_suffixes = {
+            ".py",
+            ".js",
+            ".jsx",
+            ".ts",
+            ".tsx",
+            ".md",
+            ".toml",
+            ".yaml",
+            ".yml",
+            ".json",
+            ".sql",
+        }
         for path in sorted(self.workspace.rglob("*")):
             if not path.is_file():
                 continue
@@ -86,6 +120,8 @@ class HybridCodeRetriever:
             symbol_text = ""
             if rel in self.repo_map.files:
                 symbol_text = " ".join(s.signature for s in self.repo_map.files[rel].symbols)
+            elif rel in self.polyglot_map.symbols_by_file:
+                symbol_text = " ".join(s.name for s in self.polyglot_map.symbols_by_file[rel])
             tokens = tokenize_code(f"{rel} {symbol_text}\n{content}")
             doc = _IndexedDoc(path=rel, content=content, tokens=tokens)
             self.docs.append(doc)
@@ -227,6 +263,12 @@ class HybridCodeRetriever:
                         matched_syms.append(sym.name)
                 in_degree = len(self.repo_map.reverse_deps.get(doc.path, []))
                 ast_bonus = min(0.0006, 0.00018 * len(matched_syms) + 0.00004 * in_degree)
+            elif doc.path in self.polyglot_map.symbols_by_file:
+                for ps in self.polyglot_map.symbols_by_file[doc.path]:
+                    if set(tokenize_code(ps.name)) & query_token_set:
+                        matched_syms.append(ps.name)
+                pr = self.polyglot_map.pagerank_scores.get(doc.path, 0.0)
+                ast_bonus = min(0.0006, 0.00018 * len(matched_syms) + 0.001 * pr)
 
             # Prefer implementation files slightly over test files when diagnosing source bugs
             if Path(doc.path).name.startswith("test_"):
@@ -236,6 +278,57 @@ class HybridCodeRetriever:
             scored.append((total, idx, ast_bonus, matched_syms))
 
         scored.sort(key=lambda item: (-item[0], self.docs[item[1]].path))
+        if mode == RetrievalMode.NEURAL_RERANK and scored:
+            import torch
+
+            bi_tok, bi_mod, ce_tok, ce_mod = _load_code_neural_models()
+            pool = scored[: max(top_k * 2, 6)]
+            texts = [f"{self.docs[i].path}\n{self.docs[i].content[:500]}" for _, i, _, _ in pool]
+            with torch.inference_mode():
+                q_enc = bi_tok([query], return_tensors="pt", truncation=True, max_length=256)
+                d_enc = bi_tok(
+                    texts, return_tensors="pt", padding=True, truncation=True, max_length=256
+                )
+                q_emb = torch.nn.functional.normalize(
+                    bi_mod(**q_enc).last_hidden_state[:, 0], dim=-1
+                )
+                d_emb = torch.nn.functional.normalize(
+                    bi_mod(**d_enc).last_hidden_state[:, 0], dim=-1
+                )
+                bi_sims = (d_emb @ q_emb.T).squeeze(-1).tolist()
+
+                ce_inp = ce_tok(
+                    [query] * len(texts),
+                    texts,
+                    return_tensors="pt",
+                    padding=True,
+                    truncation=True,
+                    max_length=256,
+                )
+                ce_logits = ce_mod(**ce_inp).logits.squeeze(-1).tolist()
+                if isinstance(ce_logits, float):
+                    ce_logits = [ce_logits]
+                if isinstance(bi_sims, float):
+                    bi_sims = [bi_sims]
+
+            reranked = []
+            for k_idx, (rrf_sc, doc_i, ast_b, syms) in enumerate(pool):
+                neural_sc = 0.015 * float(ce_logits[k_idx]) + 0.01 * float(bi_sims[k_idx])
+                reranked.append((rrf_sc + neural_sc, doc_i, ast_b, syms, float(bi_sims[k_idx])))
+            reranked.sort(key=lambda item: (-item[0], self.docs[item[1]].path))
+            return [
+                RetrievalResult(
+                    path=self.docs[idx].path,
+                    score=round(tot, 5),
+                    bm25_score=round(bm25[idx], 4),
+                    dense_score=round(bge_s, 4),
+                    ast_bonus=round(ast_b, 5),
+                    matched_symbols=syms[:8],
+                    content=self.docs[idx].content,
+                )
+                for tot, idx, ast_b, syms, bge_s in reranked[:top_k]
+            ]
+
         return [
             RetrievalResult(
                 path=self.docs[idx].path,

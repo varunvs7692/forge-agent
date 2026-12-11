@@ -1,0 +1,165 @@
+"""Polyglot Tree-sitter CST/AST parser + NetworkX PageRank RepoMap (Python, JS, TS/TSX)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import networkx as nx
+import tree_sitter_javascript as tsjs
+import tree_sitter_python as tspython
+import tree_sitter_typescript as tsts
+from tree_sitter import Language, Node, Parser
+
+from forge_agent.retrieval.ast_map import IGNORED_DIRS
+
+_PY_LANG = Language(tspython.language())
+_JS_LANG = Language(tsjs.language())
+_TS_LANG = Language(tsts.language_typescript())
+_TSX_LANG = Language(tsts.language_tsx())
+
+_LANG_BY_SUFFIX: dict[str, tuple[str, Language]] = {
+    ".py": ("python", _PY_LANG),
+    ".js": ("javascript", _JS_LANG),
+    ".jsx": ("javascript", _JS_LANG),
+    ".ts": ("typescript", _TS_LANG),
+    ".tsx": ("tsx", _TSX_LANG),
+}
+
+_DEF_NODE_TYPES = {
+    "function_definition",
+    "async_function_definition",
+    "class_definition",
+    "function_declaration",
+    "class_declaration",
+    "method_definition",
+    "interface_declaration",
+    "type_alias_declaration",
+    "lexical_declaration",
+}
+
+
+@dataclass(frozen=True)
+class PolyglotSymbol:
+    """Symbol definition parsed via Tree-sitter across Python/JS/TS files."""
+
+    name: str
+    kind: str
+    language: str
+    path: str
+    start_line: int
+
+
+@dataclass
+class PolyglotRepoMap:
+    """Multi-language symbol index + NetworkX PageRank file/symbol centrality."""
+
+    symbols_by_file: dict[str, list[PolyglotSymbol]] = field(default_factory=dict)
+    pagerank_scores: dict[str, float] = field(default_factory=dict)
+    edges: list[tuple[str, str, int]] = field(default_factory=list)
+    languages_detected: list[str] = field(default_factory=list)
+
+
+def _walk_nodes(root: Node) -> list[Node]:
+    out: list[Node] = []
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        out.append(cur)
+        stack.extend(reversed(cur.children))
+    return out
+
+
+def _extract_name(node: Node, src: bytes) -> str:
+    name_child = node.child_by_field_name("name")
+    if name_child is not None:
+        return src[name_child.start_byte : name_child.end_byte].decode("utf-8", errors="ignore")
+    for ch in node.children:
+        if ch.type in {"identifier", "property_identifier", "type_identifier"}:
+            return src[ch.start_byte : ch.end_byte].decode("utf-8", errors="ignore")
+        if ch.type == "variable_declarator":
+            inner = ch.child_by_field_name("name")
+            if inner is not None:
+                return src[inner.start_byte : inner.end_byte].decode("utf-8", errors="ignore")
+    return ""
+
+
+def build_polyglot_pagerank_map(workspace: Path) -> PolyglotRepoMap:
+    """Parse Python, JS, and TS/TSX files via Tree-sitter and rank centrality with PageRank."""
+    parsers: dict[str, Parser] = {
+        lang_name: Parser(lang) for lang_name, lang in set(_LANG_BY_SUFFIX.values())
+    }
+    symbols_by_file: dict[str, list[PolyglotSymbol]] = {}
+    symbol_owners: dict[str, set[str]] = {}
+    file_identifiers: dict[str, list[str]] = {}
+    langs_seen: set[str] = set()
+
+    for path in sorted(workspace.rglob("*")):
+        if not path.is_file() or any(p in IGNORED_DIRS for p in path.parts):
+            continue
+        spec = _LANG_BY_SUFFIX.get(path.suffix.lower())
+        if spec is None:
+            continue
+        lang_name, _ = spec
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            continue
+        rel = path.relative_to(workspace).as_posix()
+        langs_seen.add(lang_name)
+
+        tree = parsers[lang_name].parse(raw)
+        syms: list[PolyglotSymbol] = []
+        idents: list[str] = []
+
+        for node in _walk_nodes(tree.root_node):
+            if node.type in _DEF_NODE_TYPES:
+                sym_name = _extract_name(node, raw)
+                if sym_name and len(sym_name) >= 2:
+                    syms.append(
+                        PolyglotSymbol(
+                            name=sym_name,
+                            kind=node.type,
+                            language=lang_name,
+                            path=rel,
+                            start_line=int(node.start_point[0]) + 1,
+                        )
+                    )
+                    symbol_owners.setdefault(sym_name, set()).add(rel)
+            elif node.type in {"identifier", "property_identifier", "type_identifier"}:
+                ident = raw[node.start_byte : node.end_byte].decode("utf-8", errors="ignore")
+                if len(ident) >= 2:
+                    idents.append(ident)
+
+        symbols_by_file[rel] = syms
+        file_identifiers[rel] = idents
+
+    graph: Any = nx.DiGraph()
+    for fpath in symbols_by_file:
+        graph.add_node(fpath)
+
+    edge_weights: dict[tuple[str, str], int] = {}
+    for src_file, idents in file_identifiers.items():
+        for ident in idents:
+            for dst_file in symbol_owners.get(ident, set()):
+                if dst_file != src_file:
+                    key = (src_file, dst_file)
+                    edge_weights[key] = edge_weights.get(key, 0) + 1
+
+    edges: list[tuple[str, str, int]] = []
+    for (u, v), w in edge_weights.items():
+        graph.add_edge(u, v, weight=float(w))
+        edges.append((u, v, w))
+
+    pagerank: dict[str, float] = {}
+    if graph.number_of_nodes() > 0:
+        pr_raw = nx.pagerank(graph, alpha=0.85, weight="weight")
+        pagerank = {str(k): round(float(v), 6) for k, v in pr_raw.items()}
+
+    return PolyglotRepoMap(
+        symbols_by_file=symbols_by_file,
+        pagerank_scores=pagerank,
+        edges=sorted(edges),
+        languages_detected=sorted(langs_seen),
+    )

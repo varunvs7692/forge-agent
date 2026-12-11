@@ -17,6 +17,7 @@ class AgentMode(StrEnum):
     MULTI_AGENT_NO_CRITIC = "multi_agent_no_critic"
     MULTI_AGENT_BM25 = "multi_agent_bm25"
     BEST_OF_N = "best_of_n"
+    MCTS_TREE_SEARCH = "mcts_tree_search"
 
 
 class RetrievalMode(StrEnum):
@@ -25,6 +26,7 @@ class RetrievalMode(StrEnum):
     GREP = "grep"
     BM25 = "bm25"
     HYBRID_RRF = "hybrid_rrf"
+    NEURAL_RERANK = "neural_rerank"
 
 
 class FailureMode(StrEnum):

@@ -14,7 +14,7 @@ class ForgeSettings(BaseSettings):
 
     model_config = SettingsConfigDict(env_prefix="FORGE_", env_file=".env", extra="ignore")
 
-    provider: Literal["replay", "openai", "anthropic", "ollama"] = "replay"
+    provider: Literal["replay", "local_hf", "openai", "anthropic", "ollama"] = "replay"
     model: str = "replay-solver-v1"
     openai_api_key: str | None = None
     openai_base_url: str = "https://api.openai.com/v1"

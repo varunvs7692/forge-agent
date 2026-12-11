@@ -20,9 +20,9 @@ flowchart TD
 
 ## Production Engineering Highlights
 
-1. **AST Repo Map, Call-Graph Impact & Hybrid RRF Retrieval** ([`retrieval/`](src/forge_agent/retrieval)):
-   - Parses Python modules via stdlib `ast` into class/function signatures, reverse import dependencies, and 2-hop upstream caller `CallGraph` impact radius ([`call_graph.py`](src/forge_agent/retrieval/call_graph.py)).
-   - Fuses **Okapi BM25** + **TF-IDF/SVD Dense Cosine Vectors** via **Reciprocal Rank Fusion ($k=60$)** + AST symbol/dependency boost.
+1. **Polyglot Tree-sitter RepoMap, Neural Code Rerank & Call-Graph** ([`retrieval/`](src/forge_agent/retrieval)):
+   - Parses Python, JavaScript, and TypeScript/TSX modules via native C-backed **`tree-sitter`** grammars into cross-file dependency graphs ranked by **NetworkX PageRank** (`build_polyglot_pagerank_map`, e.g. `43 files / 294 cross-file edges`) plus Python `ast` 2-hop upstream caller impact radius ([`call_graph.py`](src/forge_agent/retrieval/call_graph.py)).
+   - Fuses **Okapi BM25** + **TF-IDF/SVD** via **Reciprocal Rank Fusion ($k=60$)** + Tree-sitter PageRank, or enables pretrained **`BAAI/bge-small-en-v1.5` + `cross-encoder/ms-marco-MiniLM-L-6-v2`** neural reranking (`RetrievalMode.NEURAL_RERANK`).
    - Packs highest-signal code strictly within `max_context_tokens`.
 2. **Defense-in-Depth Sandbox, AST Critic & Security Benchmark (`SecBench`)** ([`sandbox/`](src/forge_agent/sandbox), [`security_eval.py`](src/forge_agent/evals/security_eval.py)):
    - Workspace path confinement blocking traversal (`..`), absolute paths, and secret files (`.env`, `.pem`, `.key`, `.git/`).
@@ -35,11 +35,12 @@ flowchart TD
    - Emits hierarchical OTel spans (`orchestrator -> planner/retriever/author/critic -> tool`) capturing per-step `prompt_tokens`, `completion_tokens`, `cost_usd`, latency, and failure codes (`context_miss`, `syntax_error`, `test_failure`, `hitl_rejected`, `guardrail_blocked`, `budget_exceeded`).
    - Persists runs, spans, and ablation reports to SQLite + JSONL, streamed live over SSE to the web console, and optionally exports spans to **Jaeger / OTLP** (`FORGE_OTLP_ENDPOINT`).
 5. **Resilient Multi-Provider Layer** ([`providers/`](src/forge_agent/providers)):
-   - Supports OpenAI-compatible (`/chat/completions` — OpenAI, Gemini compat, Ollama, vLLM), Anthropic (`/v1/messages`), and a deterministic offline rule-guided solver (`replay-solver-v1`) for zero-cost CI and architecture ablations.
+   - Supports OpenAI-compatible (`/chat/completions` — OpenAI, Gemini compat, Ollama, vLLM), Anthropic (`/v1/messages`), local HuggingFace **`SmolLM2-135M-Instruct`** tool calling (`FORGE_PROVIDER=local_hf` in [`hf_provider.py`](src/forge_agent/providers/hf_provider.py)), and deterministic `replay-solver-v1` for CI ablations.
    - Exponential jittered retries on 429/5xx + sliding-threshold `CircuitBreaker`.
-6. **Model Context Protocol (MCP) Server & Best-of-N Verification Swarm** ([`mcp_server.py`](src/forge_agent/mcp_server.py), [`best_of_n.py`](src/forge_agent/agents/best_of_n.py)):
+6. **MCP Server, Best-of-N Swarm, MCTS UCB1 Tree Search & Live `SWE-bench_Lite`** ([`mcp_server.py`](src/forge_agent/mcp_server.py), [`tree_search.py`](src/forge_agent/agents/tree_search.py), [`swebench.py`](src/forge_agent/evals/swebench.py)):
    - Exposes `forge_repo_map`, `forge_impact_analysis`, `forge_hybrid_search`, `forge_safe_read`, and non-destructive `forge_verify_patch` over `FastMCP` stdio transport (`forge mcp`).
-   - `AgentMode.BEST_OF_N` launches 3 diverse candidate trajectories in isolated temp copies concurrently and selects the highest-utility passing minimal patch.
+   - `AgentMode.MCTS_TREE_SEARCH` explores candidate patches across hybrid/neural/BM25 nodes via **UCB1 selection**, expanding child branches with sandbox stderr reflexion traces when tests fail.
+   - `forge swebench-lite` / `/api/swebench-lite` pulls verified `princeton-nlp/SWE-bench_Lite` instances directly from HuggingFace (`astropy__astropy-12907`, `astropy__astropy-14182`, `astropy__astropy-14365`).
 
 ## Measured 4-Arm Ablation Benchmark (`forge-bench-v1`, 12 Multi-File Tasks)
 
@@ -72,16 +73,17 @@ Measured via `python -m forge_agent.cli retrieval-eval`:
 ```bash
 cd forge-agent
 
-# 1. Lint, typecheck, diagnostics, and full test suite (26 tests)
+# 1. Lint, strict typecheck (43 files), diagnostics, and full test suite (29 tests)
 ruff check src tests
 mypy src
 python run.py doctor
-python run.py retrieval-eval
+python run.py repo-map src
+python run.py swebench-lite --limit 3
 python run.py sec-eval
 pytest -v
 
-# 2. Run single task or Best-of-N swarm (with optional HITL approval gate)
-python run.py run --task task_08_currency_ledger --mode best_of_n
+# 2. Run MCTS UCB1 Tree Search or Best-of-N swarm
+python run.py run --task task_08_currency_ledger --mode mcts_tree_search
 
 # 3. Launch Model Context Protocol (MCP) stdio server
 python run.py mcp

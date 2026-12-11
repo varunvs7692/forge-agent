@@ -24,6 +24,13 @@ dependencies = [
     "opentelemetry-sdk>=1.28.0",
     "sse-starlette>=2.1.0",
     "mcp>=1.0.0",
+    "tree-sitter>=0.23.0",
+    "tree-sitter-python>=0.23.0",
+    "tree-sitter-javascript>=0.23.0",
+    "tree-sitter-typescript>=0.23.0",
+    "networkx>=3.3",
+    "transformers>=4.45.0",
+    "torch>=2.2.0",
 ]
 
 [project.optional-dependencies]
@@ -67,5 +74,14 @@ mypy_path = "src"
 packages = ["forge_agent"]
 
 [[tool.mypy.overrides]]
-module = ["sklearn.*", "sse_starlette.*"]
+module = [
+    "sklearn.*",
+    "sse_starlette.*",
+    "tree_sitter.*",
+    "tree_sitter_python.*",
+    "tree_sitter_javascript.*",
+    "tree_sitter_typescript.*",
+    "networkx.*",
+    "transformers.*",
+]
 ignore_missing_imports = true
