@@ -1,0 +1,246 @@
+"""High-level run orchestrator wiring workspace isolation, agents, sandbox, and telemetry."""
+
+from __future__ import annotations
+
+import shutil
+import tempfile
+import time
+import uuid
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from forge_agent.agents.multi_agent import run_multi_agent
+from forge_agent.agents.single_agent import run_single_agent
+from forge_agent.agents.tools import ToolRegistry
+from forge_agent.core.config import ForgeSettings, get_settings
+from forge_agent.core.models import (
+    AgentMode,
+    BenchmarkTask,
+    FailureMode,
+    RetrievalMode,
+    RunMetrics,
+    SpanRecord,
+)
+from forge_agent.observability.store import TelemetryStore
+from forge_agent.observability.tracer import RunTracer
+from forge_agent.providers.base import LLMProvider
+from forge_agent.providers.factory import build_provider
+from forge_agent.retrieval.hybrid_retriever import HybridCodeRetriever
+from forge_agent.sandbox.hitl import ApprovalBroker, ApprovalPolicy
+from forge_agent.sandbox.runner import SandboxBackend, build_sandbox
+
+
+def _mode_defaults(mode: AgentMode) -> tuple[RetrievalMode, bool]:
+    if mode == AgentMode.SINGLE_AGENT:
+        return RetrievalMode.GREP, False
+    if mode == AgentMode.MULTI_AGENT_BM25:
+        return RetrievalMode.BM25, True
+    if mode == AgentMode.MULTI_AGENT_NO_CRITIC:
+        return RetrievalMode.HYBRID_RRF, False
+    return RetrievalMode.HYBRID_RRF, True
+
+
+def materialize_task_workspace(task: BenchmarkTask, target_dir: Path) -> None:
+    """Write all files of a BenchmarkTask into `target_dir` safely."""
+    root = target_dir.resolve()
+    for rel_path, content in task.files.items():
+        dest = (root / rel_path).resolve()
+        dest.relative_to(root)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(content, encoding="utf-8")
+
+
+async def run_workspace_task(
+    workspace: Path,
+    issue_description: str,
+    task_id: str = "custom-task",
+    test_command: str = "pytest -q",
+    mode: AgentMode = AgentMode.MULTI_AGENT,
+    retrieval_mode: RetrievalMode | None = None,
+    provider: LLMProvider | None = None,
+    sandbox: SandboxBackend | None = None,
+    store: TelemetryStore | None = None,
+    approval_broker: ApprovalBroker | None = None,
+    settings: ForgeSettings | None = None,
+    run_id: str | None = None,
+    event_sink: Callable[[dict[str, Any]], None] | None = None,
+    persist: bool = True,
+) -> tuple[RunMetrics, list[SpanRecord]]:
+    """Run an agent pipeline on a workspace directory and verify final tests in sandbox."""
+    cfg = settings or get_settings()
+    actual_run_id = run_id or f"run_{uuid.uuid4().hex[:10]}"
+    default_ret, enable_critic = _mode_defaults(mode)
+    eff_retrieval = retrieval_mode or default_ret
+
+    active_provider = provider or build_provider(cfg)
+    active_sandbox = sandbox or build_sandbox(cfg.sandbox_backend, cfg.docker_image)
+    active_store = (
+        store
+        if store is not None
+        else (TelemetryStore(cfg.db_path) if persist else None)
+    )
+    broker = approval_broker or ApprovalBroker(
+        ApprovalPolicy(
+            require_hitl=cfg.require_hitl,
+            line_threshold=cfg.hitl_line_threshold,
+        )
+    )
+    tracer = RunTracer(
+        run_id=actual_run_id,
+        store=active_store,
+        jsonl_path=cfg.trace_jsonl_path if persist else None,
+        event_sink=event_sink,
+    )
+
+    started = time.perf_counter()
+    retriever = HybridCodeRetriever(workspace)
+    tools = ToolRegistry(
+        run_id=actual_run_id,
+        workspace=workspace,
+        retriever=retriever,
+        retrieval_mode=eff_retrieval,
+        sandbox=active_sandbox,
+        approval_broker=broker,
+        tracer=tracer,
+        timeout_sec=cfg.sandbox_timeout_sec,
+    )
+
+    async with tracer.span(
+        f"run.{mode.value}",
+        stage="orchestrator",
+        attributes={
+            "task_id": task_id,
+            "agent.mode": mode.value,
+            "retrieval.mode": eff_retrieval.value,
+            "llm.model": active_provider.model,
+        },
+    ) as root_span:
+        try:
+            if mode == AgentMode.SINGLE_AGENT:
+                outcome = await run_single_agent(
+                    issue_description=issue_description,
+                    test_command=test_command,
+                    provider=active_provider,
+                    tools=tools,
+                    tracer=tracer,
+                    max_steps=cfg.max_steps,
+                    max_cost_usd=cfg.max_cost_usd,
+                )
+            else:
+                outcome = await run_multi_agent(
+                    issue_description=issue_description,
+                    test_command=test_command,
+                    provider=active_provider,
+                    tools=tools,
+                    tracer=tracer,
+                    retrieval_mode=eff_retrieval,
+                    enable_critic=enable_critic,
+                    max_steps=cfg.max_steps,
+                    max_repairs=cfg.max_repairs,
+                    max_cost_usd=cfg.max_cost_usd,
+                    max_context_tokens=cfg.max_context_tokens,
+                )
+        except Exception as exc:
+            elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            root_span.mark_failure(FailureMode.PROVIDER_ERROR, str(exc))
+            spans = tracer.flush()
+            metrics = RunMetrics(
+                run_id=actual_run_id,
+                task_id=task_id,
+                mode=mode,
+                retrieval_mode=eff_retrieval,
+                model=active_provider.model,
+                resolved=False,
+                failure_mode=FailureMode.PROVIDER_ERROR,
+                latency_ms=elapsed_ms,
+                error=str(exc),
+            )
+            if active_store is not None:
+                active_store.save_run(metrics)
+            return metrics, spans
+
+        # Objective authoritative verification in sandbox
+        async with tracer.span("stage.final_verification", stage="verifier") as v_span:
+            final_test = await active_sandbox.run_command(
+                workspace=workspace,
+                command=test_command,
+                timeout_sec=cfg.sandbox_timeout_sec,
+            )
+            resolved = final_test.exit_code == 0 and not final_test.timed_out
+            fail_mode: FailureMode = FailureMode.NONE
+            if not resolved:
+                fail_mode = (
+                    FailureMode.SANDBOX_TIMEOUT
+                    if final_test.timed_out
+                    else (
+                        outcome.failure_mode
+                        if outcome.failure_mode != FailureMode.NONE
+                        else FailureMode.TEST_FAILURE
+                    )
+                )
+                v_span.mark_failure(fail_mode, final_test.combined_output[:300])
+            else:
+                fail_mode = FailureMode.NONE
+
+        root_span.set_attribute("forge.resolved", resolved)
+        root_span.record_llm(active_provider.model, outcome.usage, outcome.cost_usd)
+
+    elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+    spans = tracer.flush()
+    metrics = RunMetrics(
+        run_id=actual_run_id,
+        task_id=task_id,
+        mode=mode,
+        retrieval_mode=eff_retrieval,
+        model=active_provider.model,
+        resolved=resolved,
+        failure_mode=fail_mode,
+        usage=outcome.usage,
+        cost_usd=outcome.cost_usd,
+        latency_ms=elapsed_ms,
+        steps=outcome.steps,
+        repairs=outcome.repairs,
+        files_modified=sorted(tools.modified_files),
+        diff=tools.build_cumulative_diff(),
+        final_summary=outcome.summary,
+        test_output=final_test.combined_output,
+        error=outcome.error,
+    )
+    if active_store is not None:
+        active_store.save_run(metrics)
+    tracer.emit_event("run_complete", {"resolved": resolved, "failure_mode": fail_mode.value})
+    return metrics, spans
+
+
+async def run_benchmark_task(
+    task: BenchmarkTask,
+    mode: AgentMode = AgentMode.MULTI_AGENT,
+    retrieval_mode: RetrievalMode | None = None,
+    provider: LLMProvider | None = None,
+    sandbox: SandboxBackend | None = None,
+    store: TelemetryStore | None = None,
+    approval_broker: ApprovalBroker | None = None,
+    settings: ForgeSettings | None = None,
+    keep_workspace: bool = False,
+) -> tuple[RunMetrics, list[SpanRecord]]:
+    """Materialize a BenchmarkTask into an isolated temp directory and run it."""
+    tmp_dir = Path(tempfile.mkdtemp(prefix=f"forge_{task.task_id}_"))
+    try:
+        materialize_task_workspace(task, tmp_dir)
+        return await run_workspace_task(
+            workspace=tmp_dir,
+            issue_description=f"{task.title}\n\n{task.description}",
+            task_id=task.task_id,
+            test_command=task.test_command,
+            mode=mode,
+            retrieval_mode=retrieval_mode,
+            provider=provider,
+            sandbox=sandbox,
+            store=store,
+            approval_broker=approval_broker,
+            settings=settings,
+        )
+    finally:
+        if not keep_workspace:
+            shutil.rmtree(tmp_dir, ignore_errors=True)

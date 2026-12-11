@@ -1,0 +1,250 @@
+"""Code-aware hybrid retriever combining Okapi BM25, SVD dense vectors, RRF, and AST signals."""
+
+from __future__ import annotations
+
+import math
+import re
+from collections import Counter
+from pathlib import Path
+
+import numpy as np
+from pydantic import BaseModel, Field
+from sklearn.decomposition import TruncatedSVD
+from sklearn.feature_extraction.text import TfidfVectorizer
+
+from forge_agent.core.models import RetrievalMode
+from forge_agent.retrieval.ast_map import IGNORED_DIRS, RepoMap, build_repo_map
+
+_CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])")
+_TOKEN_RE = re.compile(r"[a-zA-Z0-9_]+")
+
+
+def tokenize_code(text: str) -> list[str]:
+    """Split identifiers on camelCase, snake_case, and punctuation into lowercase tokens."""
+    expanded = _CAMEL_RE.sub(r"\1 \2", text)
+    raw_tokens = _TOKEN_RE.findall(expanded)
+    tokens: list[str] = []
+    for tok in raw_tokens:
+        lower = tok.lower()
+        parts = [p for p in lower.split("_") if p]
+        if len(parts) > 1:
+            tokens.append(lower)
+            tokens.extend(parts)
+        elif parts:
+            tokens.append(parts[0])
+    return tokens
+
+
+class RetrievalResult(BaseModel):
+    """Ranked repository file hit with component scores for observability."""
+
+    path: str
+    score: float
+    bm25_score: float = 0.0
+    dense_score: float = 0.0
+    ast_bonus: float = 0.0
+    matched_symbols: list[str] = Field(default_factory=list)
+    content: str = ""
+
+
+class _IndexedDoc:
+    def __init__(self, path: str, content: str, tokens: list[str]) -> None:
+        self.path = path
+        self.content = content
+        self.tokens = tokens
+        self.tf = Counter(tokens)
+
+
+class HybridCodeRetriever:
+    """Indexes repository files and supports grep, BM25, and Hybrid RRF+AST retrieval."""
+
+    def __init__(self, workspace: Path, repo_map: RepoMap | None = None) -> None:
+        self.workspace = workspace
+        self.repo_map = repo_map or build_repo_map(workspace)
+        self.docs: list[_IndexedDoc] = []
+        self._doc_freq: Counter[str] = Counter()
+        self._avgdl: float = 1.0
+        self._dense_matrix: np.ndarray | None = None
+        self._vectorizer: TfidfVectorizer | None = None
+        self._svd: TruncatedSVD | None = None
+        self._build_index()
+
+    def _build_index(self) -> None:
+        allowed_suffixes = {".py", ".md", ".toml", ".yaml", ".yml", ".json", ".sql"}
+        for path in sorted(self.workspace.rglob("*")):
+            if not path.is_file():
+                continue
+            if any(part in IGNORED_DIRS for part in path.parts):
+                continue
+            if path.suffix.lower() not in allowed_suffixes:
+                continue
+            rel = path.relative_to(self.workspace).as_posix()
+            try:
+                content = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            symbol_text = ""
+            if rel in self.repo_map.files:
+                symbol_text = " ".join(s.signature for s in self.repo_map.files[rel].symbols)
+            tokens = tokenize_code(f"{rel} {symbol_text}\n{content}")
+            doc = _IndexedDoc(path=rel, content=content, tokens=tokens)
+            self.docs.append(doc)
+            for term in set(tokens):
+                self._doc_freq[term] += 1
+
+        if not self.docs:
+            return
+        self._avgdl = sum(len(d.tokens) for d in self.docs) / len(self.docs)
+
+        # Build dense semantic projection using TF-IDF + SVD (or normalized TF-IDF when tiny)
+        corpus = [" ".join(d.tokens) if d.tokens else "empty" for d in self.docs]
+        self._vectorizer = TfidfVectorizer(ngram_range=(1, 2), max_features=4096)
+        tfidf = self._vectorizer.fit_transform(corpus)
+        n_docs, n_features = tfidf.shape
+        if n_docs >= 8 and n_features >= 12:
+            n_comp = min(64, n_docs - 1, n_features - 1)
+            self._svd = TruncatedSVD(n_components=n_comp, random_state=42)
+            dense = self._svd.fit_transform(tfidf)
+        else:
+            self._svd = None
+            dense = tfidf.toarray()
+        norms = np.linalg.norm(dense, axis=1, keepdims=True)
+        norms = np.where(norms == 0.0, 1.0, norms)
+        self._dense_matrix = dense / norms
+
+    def _bm25_scores(
+        self, query_tokens: list[str], k1: float = 1.5, b: float = 0.75
+    ) -> list[float]:
+        n_docs = len(self.docs)
+        if n_docs == 0:
+            return []
+        scores: list[float] = []
+        for doc in self.docs:
+            score = 0.0
+            dl = max(1, len(doc.tokens))
+            for term in query_tokens:
+                df = self._doc_freq.get(term, 0)
+                if df == 0:
+                    continue
+                idf = math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5))
+                tf = doc.tf.get(term, 0)
+                if tf > 0:
+                    denom = tf + k1 * (1.0 - b + b * (dl / self._avgdl))
+                    score += idf * ((tf * (k1 + 1.0)) / denom)
+            scores.append(score)
+        return scores
+
+    def _dense_scores(self, query_tokens: list[str]) -> list[float]:
+        if self._dense_matrix is None or self._vectorizer is None:
+            return [0.0] * len(self.docs)
+        q_text = " ".join(query_tokens) if query_tokens else "empty"
+        q_tfidf = self._vectorizer.transform([q_text])
+        q_vec = self._svd.transform(q_tfidf) if self._svd is not None else q_tfidf.toarray()
+        norm = float(np.linalg.norm(q_vec))
+        if norm > 0.0:
+            q_vec = q_vec / norm
+        sims = (self._dense_matrix @ q_vec.T).reshape(-1)
+        return [float(x) for x in sims]
+
+    def _grep_scores(self, query: str, query_tokens: list[str]) -> list[float]:
+        raw_terms = [t.lower() for t in _TOKEN_RE.findall(query) if len(t) >= 3]
+        terms = raw_terms or query_tokens
+        scores: list[float] = []
+        for doc in self.docs:
+            haystack = f"{doc.path}\n{doc.content}".lower()
+            hits = sum(haystack.count(term) for term in set(terms))
+            scores.append(float(hits))
+        return scores
+
+    def search(
+        self,
+        query: str,
+        mode: RetrievalMode = RetrievalMode.HYBRID_RRF,
+        top_k: int = 5,
+        include_tests: bool = True,
+    ) -> list[RetrievalResult]:
+        """Rank repository files using the chosen retrieval mode."""
+        if not self.docs:
+            return []
+
+        query_tokens = tokenize_code(query)
+        candidate_indices = [
+            i
+            for i, doc in enumerate(self.docs)
+            if include_tests or not Path(doc.path).name.startswith("test_")
+        ]
+        if not candidate_indices:
+            candidate_indices = list(range(len(self.docs)))
+
+        if mode == RetrievalMode.GREP:
+            grep = self._grep_scores(query, query_tokens)
+            ranked = sorted(candidate_indices, key=lambda i: (-grep[i], self.docs[i].path))
+            return [
+                RetrievalResult(
+                    path=self.docs[i].path,
+                    score=round(grep[i], 4),
+                    content=self.docs[i].content,
+                )
+                for i in ranked[:top_k]
+            ]
+
+        bm25 = self._bm25_scores(query_tokens)
+        if mode == RetrievalMode.BM25:
+            ranked = sorted(candidate_indices, key=lambda i: (-bm25[i], self.docs[i].path))
+            return [
+                RetrievalResult(
+                    path=self.docs[i].path,
+                    score=round(bm25[i], 4),
+                    bm25_score=round(bm25[i], 4),
+                    content=self.docs[i].content,
+                )
+                for i in ranked[:top_k]
+            ]
+
+        # Hybrid RRF + AST dependency centrality + symbol match boost
+        dense = self._dense_scores(query_tokens)
+        bm25_order = sorted(candidate_indices, key=lambda i: (-bm25[i], self.docs[i].path))
+        dense_order = sorted(candidate_indices, key=lambda i: (-dense[i], self.docs[i].path))
+
+        bm25_rank = {doc_idx: rank + 1 for rank, doc_idx in enumerate(bm25_order)}
+        dense_rank = {doc_idx: rank + 1 for rank, doc_idx in enumerate(dense_order)}
+
+        rrf_k = 60.0
+        query_token_set = set(query_tokens)
+        scored: list[tuple[float, int, float, list[str]]] = []
+
+        for idx in candidate_indices:
+            doc = self.docs[idx]
+            rrf = (1.0 / (rrf_k + bm25_rank[idx])) + (1.0 / (rrf_k + dense_rank[idx]))
+
+            matched_syms: list[str] = []
+            ast_bonus = 0.0
+            fs = self.repo_map.files.get(doc.path)
+            if fs is not None:
+                for sym in fs.symbols:
+                    sym_tokens = set(tokenize_code(sym.name))
+                    if sym_tokens & query_token_set:
+                        matched_syms.append(sym.name)
+                in_degree = len(self.repo_map.reverse_deps.get(doc.path, []))
+                ast_bonus = min(0.0006, 0.00018 * len(matched_syms) + 0.00004 * in_degree)
+
+            # Prefer implementation files slightly over test files when diagnosing source bugs
+            if Path(doc.path).name.startswith("test_"):
+                ast_bonus -= 0.0005
+
+            total = rrf + ast_bonus
+            scored.append((total, idx, ast_bonus, matched_syms))
+
+        scored.sort(key=lambda item: (-item[0], self.docs[item[1]].path))
+        return [
+            RetrievalResult(
+                path=self.docs[idx].path,
+                score=round(total, 5),
+                bm25_score=round(bm25[idx], 4),
+                dense_score=round(dense[idx], 4),
+                ast_bonus=round(ast_bonus, 5),
+                matched_symbols=syms[:8],
+                content=self.docs[idx].content,
+            )
+            for total, idx, ast_bonus, syms in scored[:top_k]
+        ]

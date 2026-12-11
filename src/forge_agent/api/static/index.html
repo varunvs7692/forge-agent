@@ -1,0 +1,348 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Forge Agent — Observability & Ablation Console</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --panel: #131a26;
+      --panel-2: #192232;
+      --border: #273247;
+      --text: #e6edf7;
+      --muted: #93a4be;
+      --accent: #4f9cf9;
+      --green: #34d399;
+      --red: #f87171;
+      --amber: #fbbf24;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: Inter, system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    header {
+      padding: 16px 24px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      background: #0e1420;
+    }
+    header h1 { margin: 0; font-size: 18px; letter-spacing: 0.2px; }
+    .badge {
+      font-size: 12px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    main {
+      max-width: 1280px;
+      margin: 0 auto;
+      padding: 20px 24px 48px;
+      display: grid;
+      grid-template-columns: 360px 1fr;
+      gap: 20px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+      margin-bottom: 16px;
+    }
+    .card h2 {
+      margin: 0 0 12px;
+      font-size: 14px;
+      text-transform: uppercase;
+      letter-spacing: 0.6px;
+      color: var(--muted);
+    }
+    label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
+    select, button {
+      width: 100%;
+      padding: 9px 11px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--text);
+      font-size: 13px;
+    }
+    button {
+      cursor: pointer;
+      font-weight: 600;
+      margin-top: 12px;
+      transition: opacity 0.15s;
+    }
+    button.primary { background: var(--accent); color: #07111e; border-color: transparent; }
+    button.secondary { background: var(--panel-2); }
+    button.approve { background: var(--green); color: #052014; border: none; width: auto; padding: 6px 14px; }
+    button.reject { background: var(--red); color: #280707; border: none; width: auto; padding: 6px 14px; margin-left: 8px; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .checkbox-row { display: flex; align-items: center; gap: 8px; margin-top: 12px; font-size: 13px; }
+    .checkbox-row input { width: auto; }
+    .log-box, pre {
+      background: #080c13;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 10px;
+      font-family: var(--mono);
+      font-size: 12px;
+      overflow-x: auto;
+      max-height: 260px;
+      white-space: pre-wrap;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+    th, td {
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border);
+      text-align: left;
+    }
+    th { color: var(--muted); font-weight: 600; font-size: 12px; }
+    .pill-ok { color: var(--green); font-weight: 600; }
+    .pill-fail { color: var(--red); font-weight: 600; }
+    .pill-warn { color: var(--amber); font-weight: 600; }
+    .span-bar {
+      height: 6px;
+      border-radius: 3px;
+      background: var(--accent);
+      min-width: 4px;
+    }
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    @media (max-width: 960px) { main, .grid-2 { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Forge Agent &mdash; Coding Pipeline &amp; Eval Console</h1>
+    <span id="healthBadge" class="badge">Connecting...</span>
+  </header>
+  <main>
+    <section>
+      <div class="card">
+        <h2>Launch Run</h2>
+        <label for="taskSelect">Benchmark Task</label>
+        <select id="taskSelect"></select>
+        <label for="modeSelect">Architecture Mode</label>
+        <select id="modeSelect">
+          <option value="multi_agent">Multi-Agent Full (Hybrid RRF + Critic)</option>
+          <option value="multi_agent_no_critic">Multi-Agent (No Critic)</option>
+          <option value="multi_agent_bm25">Multi-Agent (BM25 + Critic)</option>
+          <option value="single_agent">Single-Agent Baseline (Grep)</option>
+        </select>
+        <div class="checkbox-row">
+          <input type="checkbox" id="hitlCheck" />
+          <label for="hitlCheck" style="margin:0;">Require HITL Patch Approval</label>
+        </div>
+        <button id="runBtn" class="primary">Run Agent Pipeline</button>
+        <button id="ablateBtn" class="secondary">Run 4-Arm Ablation Benchmark</button>
+      </div>
+
+      <div id="hitlCard" class="card" style="display:none; border-color: var(--amber);">
+        <h2>Pending HITL Approval</h2>
+        <div id="hitlInfo" style="font-size:13px; margin-bottom:8px;"></div>
+        <pre id="hitlDiff"></pre>
+        <button id="approveBtn" class="approve">Approve Patch</button>
+        <button id="rejectBtn" class="reject">Reject Patch</button>
+      </div>
+
+      <div class="card">
+        <h2>Recent Runs</h2>
+        <div id="runsList" style="font-size:12px;">Loading...</div>
+      </div>
+    </section>
+
+    <section>
+      <div class="card">
+        <h2>Ablation Benchmark Comparison</h2>
+        <div id="ablationBox" style="font-size:13px; color:var(--muted);">
+          No ablation run yet. Click "Run 4-Arm Ablation Benchmark" to generate metrics.
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Live Event Stream</h2>
+        <div id="liveStream" class="log-box">Ready.</div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h2>OpenTelemetry Trace Waterfall</h2>
+          <div id="spansBox" style="font-size:12px; color:var(--muted);">Select or run a task to inspect spans.</div>
+        </div>
+        <div class="card">
+          <h2>Generated Unified Diff</h2>
+          <pre id="diffBox">(no diff loaded)</pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    let currentApprovalId = null;
+    const el = (id) => document.getElementById(id);
+
+    async function init() {
+      const h = await fetch('/health').then(r => r.json());
+      el('healthBadge').textContent = `${h.provider} (${h.model}) · sandbox=${h.sandbox}`;
+
+      const tasks = await fetch('/api/tasks').then(r => r.json());
+      el('taskSelect').innerHTML = tasks
+        .map(t => `<option value="${t.task_id}">${t.task_id} [${t.difficulty}] — ${t.title}</option>`)
+        .join('');
+
+      await refreshRuns();
+      await refreshAblation();
+    }
+
+    async function refreshRuns() {
+      const runs = await fetch('/api/runs?limit=12').then(r => r.json());
+      if (!runs.length) {
+        el('runsList').textContent = 'No runs persisted yet.';
+        return;
+      }
+      el('runsList').innerHTML = runs.map(r => `
+        <div style="padding:6px 0; border-bottom:1px solid var(--border); cursor:pointer;" onclick="loadRun('${r.run_id}')">
+          <div><strong class="${r.resolved ? 'pill-ok' : 'pill-fail'}">${r.resolved ? 'PASS' : 'FAIL'}</strong> · ${r.task_id}</div>
+          <div style="color:var(--muted);">${r.mode} · $${r.cost_usd.toFixed(5)} · ${r.latency_ms.toFixed(0)}ms</div>
+        </div>
+      `).join('');
+    }
+
+    async function refreshAblation() {
+      const data = await fetch('/api/benchmarks/latest').then(r => r.json());
+      if (!data.report) return;
+      const arms = data.report.arms || [];
+      el('ablationBox').innerHTML = `
+        <div style="margin-bottom:8px; color:var(--text);">
+          Dataset: <strong>${data.report.dataset_name}</strong> · Model: <code>${data.report.model}</code>
+        </div>
+        <table>
+          <thead><tr><th>Arm</th><th>Pass@1</th><th>Resolved</th><th>Mean Cost</th><th>p50 ms</th><th>Tokens</th><th>Failures</th></tr></thead>
+          <tbody>
+            ${arms.map(a => `
+              <tr>
+                <td>${a.arm_name}</td>
+                <td><strong>${(a.pass_rate * 100).toFixed(1)}%</strong></td>
+                <td>${a.resolved_tasks}/${a.total_tasks}</td>
+                <td>$${a.mean_cost_usd.toFixed(5)}</td>
+                <td>${a.p50_latency_ms.toFixed(1)}</td>
+                <td>${a.mean_tokens.toFixed(0)}</td>
+                <td>${Object.entries(a.failure_breakdown || {}).map(([k,v]) => `${k}:${v}`).join(', ') || 'none'}</td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+      `;
+    }
+
+    async function loadRun(runId) {
+      const detail = await fetch(`/api/runs/${runId}`).then(r => r.json());
+      const spans = detail.spans || [];
+      const maxDur = Math.max(1, ...spans.map(s => s.duration_ms || 0));
+      el('spansBox').innerHTML = `
+        <table>
+          <thead><tr><th>Span</th><th>Stage</th><th>Dur</th><th>Tokens</th><th>Bar</th></tr></thead>
+          <tbody>
+            ${spans.map(s => `
+              <tr>
+                <td>${s.name}</td>
+                <td>${s.stage}</td>
+                <td>${s.duration_ms.toFixed(1)}ms</td>
+                <td>${s.prompt_tokens + s.completion_tokens}</td>
+                <td style="width:90px;"><div class="span-bar" style="width:${Math.max(6, (s.duration_ms / maxDur) * 100)}%"></div></td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+      `;
+      el('diffBox').textContent = detail.run.diff || '(no file edits)';
+    }
+
+    el('runBtn').onclick = async () => {
+      el('liveStream').textContent = 'Starting run...\n';
+      const resp = await fetch('/api/runs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          task_id: el('taskSelect').value,
+          mode: el('modeSelect').value,
+          require_hitl: el('hitlCheck').checked,
+        }),
+      }).then(r => r.json());
+
+      const es = new EventSource(`/api/runs/${resp.run_id}/events`);
+      const log = (msg) => {
+        el('liveStream').textContent += msg + '\n';
+        el('liveStream').scrollTop = el('liveStream').scrollHeight;
+      };
+      es.onmessage = async (ev) => {
+        const data = JSON.parse(ev.data);
+        log(`[${data.type}] ${JSON.stringify(data)}`);
+      };
+      for (const evt of ['span_start', 'span_end', 'patch_applied', 'approval_required', 'approval_decided', 'run_complete', 'error']) {
+        es.addEventListener(evt, async (ev) => {
+          const data = JSON.parse(ev.data);
+          log(`[${evt}] ${data.name || data.path || ''} ${data.duration_ms ? data.duration_ms + 'ms' : ''}`);
+          if (evt === 'approval_required') {
+            currentApprovalId = data.request.request_id;
+            el('hitlCard').style.display = 'block';
+            el('hitlInfo').textContent = `${data.request.summary} — ${data.request.reason}`;
+            el('hitlDiff').textContent = data.request.diff_preview;
+          }
+          if (evt === 'approval_decided') {
+            el('hitlCard').style.display = 'none';
+            currentApprovalId = null;
+          }
+          if (evt === 'run_complete' || evt === 'error') {
+            es.close();
+            await refreshRuns();
+            await loadRun(resp.run_id);
+          }
+        });
+      }
+    };
+
+    async function sendDecision(approved) {
+      if (!currentApprovalId) return;
+      await fetch(`/api/approvals/${currentApprovalId}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ approved, comment: approved ? 'Approved via UI' : 'Rejected via UI' }),
+      });
+    }
+    el('approveBtn').onclick = () => sendDecision(true);
+    el('rejectBtn').onclick = () => sendDecision(false);
+
+    el('ablateBtn').onclick = async () => {
+      el('ablateBtn').disabled = true;
+      el('ablateBtn').textContent = 'Running 4-arm ablation...';
+      try {
+        await fetch('/api/benchmarks/ablate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ limit: 12, concurrency: 3 }),
+        });
+        await refreshAblation();
+        await refreshRuns();
+      } finally {
+        el('ablateBtn').disabled = false;
+        el('ablateBtn').textContent = 'Run 4-Arm Ablation Benchmark';
+      }
+    };
+
+    init();
+  </script>
+</body>
+</html>

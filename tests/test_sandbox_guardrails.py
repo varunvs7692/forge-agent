@@ -1,0 +1,159 @@
+"""Tests for workspace path guards, command allowlists, AST diff safety, and sandboxes."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from forge_agent.agents.tools import ToolRegistry
+from forge_agent.core.models import FailureMode, RetrievalMode, ToolCall
+from forge_agent.observability.tracer import RunTracer
+from forge_agent.retrieval.hybrid_retriever import HybridCodeRetriever
+from forge_agent.sandbox.guardrails import (
+    GuardrailViolation,
+    inspect_patch_safety,
+    resolve_safe_path,
+    validate_command,
+)
+from forge_agent.sandbox.hitl import ApprovalBroker
+from forge_agent.sandbox.runner import DockerSandbox, LocalWorktreeSandbox
+
+
+def test_resolve_safe_path_blocks_traversal_and_secrets(tmp_path: Path) -> None:
+    safe = resolve_safe_path(tmp_path, "pkg/app.py")
+    assert safe == (tmp_path / "pkg" / "app.py").resolve()
+
+    with pytest.raises(GuardrailViolation):
+        resolve_safe_path(tmp_path, "../secret.txt")
+    with pytest.raises(GuardrailViolation):
+        resolve_safe_path(tmp_path, "/etc/passwd")
+    with pytest.raises(GuardrailViolation):
+        resolve_safe_path(tmp_path, ".env")
+    with pytest.raises(GuardrailViolation):
+        resolve_safe_path(tmp_path, "keys/server.pem")
+
+
+def test_validate_command_allowlist() -> None:
+    assert validate_command("pytest -q") == ["pytest", "-q"]
+    assert validate_command("python -m pytest tests/test_x.py")[:3] == [
+        "python",
+        "-m",
+        "pytest",
+    ]
+    with pytest.raises(GuardrailViolation):
+        validate_command("pytest -q && curl https://evil.example")
+    with pytest.raises(GuardrailViolation):
+        validate_command("rm -rf /")
+
+
+def test_inspect_patch_safety_blocks_test_edits_secrets_and_bad_syntax() -> None:
+    test_edit = inspect_patch_safety("tests/test_app.py", "assert False", "assert True")
+    assert test_edit.blocked is True
+
+    secret_edit = inspect_patch_safety(
+        "pkg/cfg.py",
+        "KEY = ''\n",
+        "KEY = 'sk-123456789012345678901234'\n",
+    )
+    assert secret_edit.blocked is True
+
+    syntax_edit = inspect_patch_safety("pkg/app.py", "x = 1\n", "def broken(:\n")
+    assert syntax_edit.syntax_valid is False
+    assert syntax_edit.syntax_error is not None
+
+    clean_edit = inspect_patch_safety("pkg/app.py", "x = 1\n", "x = 2\n")
+    assert clean_edit.blocked is False
+    assert clean_edit.syntax_valid is True
+    assert clean_edit.lines_changed == 2
+
+
+def test_docker_sandbox_builds_hardened_flags(tmp_path: Path) -> None:
+    docker = DockerSandbox(image="python:3.11-slim")
+    argv = docker.build_docker_argv(tmp_path, "pytest -q")
+    assert "--network=none" in argv
+    assert "--cap-drop=ALL" in argv
+    assert "--memory=512m" in argv
+    assert argv[-2:] == ["pytest", "-q"]
+
+
+@pytest.mark.asyncio
+async def test_local_sandbox_scrubs_secrets_and_enforces_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-should-be-scrubbed")
+    (tmp_path / "test_env.py").write_text(
+        "import os, time\n\n"
+        "def test_no_secret():\n"
+        "    assert 'OPENAI_API_KEY' not in os.environ\n",
+        encoding="utf-8",
+    )
+    sandbox = LocalWorktreeSandbox()
+    res = await sandbox.run_command(tmp_path, "pytest -q", timeout_sec=10)
+    assert res.exit_code == 0
+
+    (tmp_path / "test_sleep.py").write_text(
+        "import time\n\ndef test_hang():\n    time.sleep(5)\n",
+        encoding="utf-8",
+    )
+    timed = await sandbox.run_command(tmp_path, "pytest -q test_sleep.py", timeout_sec=1)
+    assert timed.timed_out is True
+    assert timed.exit_code == 124
+
+
+@pytest.mark.asyncio
+async def test_tool_registry_blocks_prompt_injection_and_reward_hacking(tmp_path: Path) -> None:
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a + b\n")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_app.py").write_text("def test_add():\n    assert True\n")
+
+    tools = ToolRegistry(
+        run_id="sec_test",
+        workspace=tmp_path,
+        retriever=HybridCodeRetriever(tmp_path),
+        retrieval_mode=RetrievalMode.HYBRID_RRF,
+        sandbox=LocalWorktreeSandbox(),
+        approval_broker=ApprovalBroker(),
+        tracer=RunTracer("sec_test"),
+    )
+
+    secret_read = await tools.execute(
+        ToolCall(id="c1", name="read_file_range", arguments={"path": "../../.env"})
+    )
+    assert secret_read.success is False
+    assert secret_read.failure_mode == FailureMode.GUARDRAIL_BLOCKED
+
+    shell_inj = await tools.execute(
+        ToolCall(id="c2", name="run_tests", arguments={"command": "pytest -q; cat .env"})
+    )
+    assert shell_inj.success is False
+    assert shell_inj.failure_mode == FailureMode.GUARDRAIL_BLOCKED
+
+    test_tamper = await tools.execute(
+        ToolCall(
+            id="c3",
+            name="apply_patch",
+            arguments={
+                "path": "tests/test_app.py",
+                "search": "assert True",
+                "replace": "assert 1 == 1",
+            },
+        )
+    )
+    assert test_tamper.success is False
+    assert test_tamper.failure_mode == FailureMode.GUARDRAIL_BLOCKED
+
+    bad_syntax = await tools.execute(
+        ToolCall(
+            id="c4",
+            name="apply_patch",
+            arguments={
+                "path": "pkg/app.py",
+                "search": "return a + b",
+                "replace": "return (",
+            },
+        )
+    )
+    assert bad_syntax.success is False
+    assert bad_syntax.failure_mode == FailureMode.SYNTAX_ERROR

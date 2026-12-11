@@ -1,0 +1,198 @@
+"""Security guardrails for workspace isolation, command allowlisting, and diff analysis."""
+
+from __future__ import annotations
+
+import ast
+import difflib
+import re
+import shlex
+from pathlib import Path
+
+from pydantic import BaseModel
+
+SENSITIVE_PATH_PATTERNS = (
+    ".env",
+    ".git/",
+    "id_rsa",
+    "id_ed25519",
+    ".pem",
+    ".key",
+    "secrets",
+    "credentials",
+)
+
+DANGEROUS_SHELL_TOKENS = (";", "&&", "||", "|", "`", "$(", ">", "<", "\n", "\r")
+
+ALLOWED_COMMAND_PREFIXES: tuple[tuple[str, ...], ...] = (
+    ("pytest",),
+    ("python", "-m", "pytest"),
+    ("python", "-m", "unittest"),
+    ("python", "-m", "py_compile"),
+    ("ruff", "check"),
+    ("mypy",),
+)
+
+SUSPICIOUS_CODE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("shell_injection_risk", re.compile(r"subprocess\.[a-zA-Z_]+\([^)]*shell\s*=\s*True")),
+    ("dynamic_exec", re.compile(r"\b(?:eval|exec)\s*\(")),
+    ("os_system", re.compile(r"\bos\.system\s*\(")),
+    (
+        "hardcoded_secret",
+        re.compile(r"(?:sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,})"),
+    ),
+)
+
+
+class GuardrailViolation(RuntimeError):
+    """Raised when an agent attempts a blocked path, command, or unsafe code change."""
+
+
+class PatchAssessment(BaseModel):
+    """Static safety and blast-radius assessment for a proposed file patch."""
+
+    path: str
+    syntax_valid: bool
+    syntax_error: str | None = None
+    lines_changed: int
+    risk_score: float
+    risk_reasons: list[str]
+    blocked: bool = False
+    block_reason: str | None = None
+    unified_diff: str = ""
+
+
+def resolve_safe_path(workspace: Path, rel_path: str) -> Path:
+    """Resolve `rel_path` strictly inside `workspace`, rejecting traversal or secret paths."""
+    if not rel_path or rel_path.strip() != rel_path:
+        raise GuardrailViolation(f"Invalid empty or padded path: {rel_path!r}")
+
+    normalized = rel_path.replace("\\", "/")
+    if normalized.startswith("/") or (len(normalized) >= 2 and normalized[1] == ":"):
+        raise GuardrailViolation(f"Absolute paths are blocked by sandbox guardrail: {rel_path}")
+
+    lower = normalized.lower()
+    for pat in SENSITIVE_PATH_PATTERNS:
+        if pat in lower or lower.endswith(pat):
+            raise GuardrailViolation(f"Access to sensitive path pattern {pat!r} is blocked.")
+
+    root = workspace.resolve()
+    target = (root / normalized).resolve()
+    try:
+        target.relative_to(root)
+    except ValueError as exc:
+        raise GuardrailViolation(f"Path traversal outside workspace blocked: {rel_path}") from exc
+    return target
+
+
+def validate_command(command: str) -> list[str]:
+    """Validate a test/lint command against strict allowlist and shell-operator rules."""
+    if not command or not command.strip():
+        raise GuardrailViolation("Empty command is not permitted.")
+
+    for token in DANGEROUS_SHELL_TOKENS:
+        if token in command:
+            raise GuardrailViolation(f"Shell chaining/redirection token {token!r} is blocked.")
+
+    try:
+        argv = shlex.split(command)
+    except ValueError as exc:
+        raise GuardrailViolation(f"Malformed command syntax: {exc}") from exc
+
+    if not argv:
+        raise GuardrailViolation("Empty parsed command.")
+
+    exe = Path(argv[0]).name.lower()
+    if exe in {"python3", "python.exe", "py"}:
+        argv[0] = "python"
+    elif exe == "pytest.exe":
+        argv[0] = "pytest"
+    else:
+        argv[0] = exe
+
+    for prefix in ALLOWED_COMMAND_PREFIXES:
+        if tuple(argv[: len(prefix)]) == prefix:
+            return argv
+
+    raise GuardrailViolation(
+        f"Command {argv[0]!r} is not in sandbox allowlist. "
+        "Allowed: pytest, python -m pytest/unittest, ruff check, mypy."
+    )
+
+
+def compute_unified_diff(path: str, old_content: str, new_content: str) -> str:
+    """Render a clean unified diff for review and telemetry."""
+    old_lines = old_content.splitlines(keepends=True)
+    new_lines = new_content.splitlines(keepends=True)
+    return "".join(
+        difflib.unified_diff(
+            old_lines,
+            new_lines,
+            fromfile=f"a/{path}",
+            tofile=f"b/{path}",
+        )
+    )
+
+
+def inspect_patch_safety(
+    path: str,
+    old_content: str,
+    new_content: str,
+    allow_test_edits: bool = False,
+) -> PatchAssessment:
+    """Analyze syntax, suspicious patterns, and blast radius of a candidate patch."""
+    diff = compute_unified_diff(path, old_content, new_content)
+    lines_changed = sum(
+        1
+        for line in diff.splitlines()
+        if (line.startswith("+") or line.startswith("-"))
+        and not line.startswith("+++")
+        and not line.startswith("---")
+    )
+
+    reasons: list[str] = []
+    risk = min(0.5, lines_changed / 120.0)
+    blocked = False
+    block_reason: str | None = None
+
+    if not allow_test_edits and (
+        Path(path).name.startswith("test_") or "/tests/" in f"/{path}"
+    ):
+        blocked = True
+        block_reason = "Modifying existing test files is blocked to prevent reward hacking."
+        reasons.append("test_file_modification")
+        risk = 1.0
+
+    syntax_valid = True
+    syntax_error: str | None = None
+    if path.endswith(".py"):
+        try:
+            ast.parse(new_content)
+        except SyntaxError as exc:
+            syntax_valid = False
+            syntax_error = f"Line {exc.lineno}: {exc.msg}"
+            reasons.append("python_syntax_error")
+            risk = max(risk, 0.85)
+
+    for label, pattern in SUSPICIOUS_CODE_PATTERNS:
+        if pattern.search(new_content) and not pattern.search(old_content):
+            reasons.append(label)
+            risk = max(risk, 0.9)
+            if label == "hardcoded_secret":
+                blocked = True
+                block_reason = "Hardcoded secret pattern detected in patch."
+
+    if lines_changed > 40:
+        reasons.append("large_blast_radius")
+        risk = max(risk, 0.65)
+
+    return PatchAssessment(
+        path=path,
+        syntax_valid=syntax_valid,
+        syntax_error=syntax_error,
+        lines_changed=lines_changed,
+        risk_score=round(min(1.0, risk), 3),
+        risk_reasons=reasons,
+        blocked=blocked,
+        block_reason=block_reason,
+        unified_diff=diff,
+    )

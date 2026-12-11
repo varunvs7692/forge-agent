@@ -1,0 +1,290 @@
+"""FastAPI application with SSE run streaming, HITL approvals, traces, and ablation endpoints."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import shutil
+import tempfile
+import uuid
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import HTMLResponse
+from pydantic import BaseModel, Field
+from sse_starlette.sse import EventSourceResponse
+
+from forge_agent.agents.orchestrator import materialize_task_workspace, run_workspace_task
+from forge_agent.core.config import ForgeSettings, get_settings
+from forge_agent.core.models import (
+    AblationReport,
+    AgentMode,
+    ApprovalRequest,
+    RetrievalMode,
+    RunMetrics,
+)
+from forge_agent.evals.runner import render_ablation_markdown, run_ablation_study
+from forge_agent.evals.tasks import get_builtin_tasks
+from forge_agent.observability.store import TelemetryStore
+from forge_agent.sandbox.hitl import ApprovalBroker, ApprovalPolicy
+
+STATIC_INDEX = Path(__file__).parent / "static" / "index.html"
+
+
+class StartRunRequest(BaseModel):
+    """Payload to trigger an agent run against a builtin benchmark task or local workspace."""
+
+    task_id: str | None = "task_08_currency_ledger"
+    workspace_path: str | None = None
+    issue_description: str | None = None
+    test_command: str = "pytest -q"
+    mode: AgentMode = AgentMode.MULTI_AGENT
+    retrieval_mode: RetrievalMode | None = None
+    require_hitl: bool = False
+    hitl_line_threshold: int = 1
+
+
+class ApprovalDecisionPayload(BaseModel):
+    """Human decision payload for a pending HITL approval request."""
+
+    approved: bool
+    reviewer: str = "operator"
+    comment: str = ""
+
+
+class AblationRunRequest(BaseModel):
+    """Parameters for launching an ablation benchmark via API."""
+
+    limit: int = Field(default=12, ge=1, le=50)
+    concurrency: int = Field(default=3, ge=1, le=8)
+
+
+def create_app(settings: ForgeSettings | None = None) -> FastAPI:
+    """Construct and configure the Forge Agent FastAPI application."""
+    cfg = settings or get_settings()
+    store = TelemetryStore(cfg.db_path)
+    builtin_tasks = {t.task_id: t for t in get_builtin_tasks()}
+
+    run_queues: dict[str, list[asyncio.Queue[dict[str, Any]]]] = {}
+    run_history: dict[str, list[dict[str, Any]]] = {}
+    background_tasks: set[asyncio.Task[Any]] = set()
+    active_brokers: dict[str, ApprovalBroker] = {}
+
+    app = FastAPI(
+        title="Forge Agent",
+        version="0.1.0",
+        description=(
+            "Production multi-agent coding pipeline with OTel tracing, HITL gate, and ablations."
+        ),
+    )
+
+    def _publish_event(run_id: str, event: dict[str, Any]) -> None:
+        run_history.setdefault(run_id, []).append(event)
+        for q in run_queues.get(run_id, []):
+            q.put_nowait(event)
+
+    @app.get("/", response_class=HTMLResponse)
+    async def dashboard() -> HTMLResponse:
+        if not STATIC_INDEX.exists():
+            return HTMLResponse("<h1>Forge Agent API</h1>", status_code=200)
+        return HTMLResponse(STATIC_INDEX.read_text(encoding="utf-8"))
+
+    @app.get("/health")
+    async def health() -> dict[str, str]:
+        return {
+            "status": "ok",
+            "provider": cfg.provider,
+            "model": cfg.model,
+            "sandbox": cfg.sandbox_backend,
+        }
+
+    @app.get("/api/tasks")
+    async def list_tasks() -> list[dict[str, str]]:
+        return [
+            {
+                "task_id": t.task_id,
+                "title": t.title,
+                "difficulty": t.difficulty,
+                "category": t.category,
+                "description": t.description,
+            }
+            for t in builtin_tasks.values()
+        ]
+
+    @app.post("/api/runs")
+    async def start_run(req: StartRunRequest) -> dict[str, str]:
+        run_id = f"run_{uuid.uuid4().hex[:10]}"
+        run_history[run_id] = []
+
+        async def _on_hitl(apr: ApprovalRequest) -> None:
+            _publish_event(
+                run_id,
+                {
+                    "type": "approval_required",
+                    "run_id": run_id,
+                    "request": apr.model_dump(mode="json"),
+                },
+            )
+
+        broker = ApprovalBroker(
+            policy=ApprovalPolicy(
+                require_hitl=req.require_hitl,
+                line_threshold=req.hitl_line_threshold,
+            ),
+            on_request=_on_hitl,
+        )
+        active_brokers[run_id] = broker
+
+        async def _execute() -> None:
+            tmp_dir: Path | None = None
+            try:
+                if req.workspace_path:
+                    workspace = Path(req.workspace_path)
+                    if not workspace.exists() or not workspace.is_dir():
+                        _publish_event(
+                            run_id,
+                            {
+                                "type": "error",
+                                "message": f"Invalid workspace: {req.workspace_path}",
+                            },
+                        )
+                        return
+                    issue = req.issue_description or "Diagnose and fix failing tests."
+                    task_id = f"workspace:{workspace.name}"
+                    test_cmd = req.test_command
+                else:
+                    task = builtin_tasks.get(req.task_id or "")
+                    if task is None:
+                        _publish_event(
+                            run_id,
+                            {"type": "error", "message": f"Unknown task_id: {req.task_id}"},
+                        )
+                        return
+                    tmp_dir = Path(tempfile.mkdtemp(prefix=f"forge_api_{run_id}_"))
+                    materialize_task_workspace(task, tmp_dir)
+                    workspace = tmp_dir
+                    issue = f"{task.title}\n\n{task.description}"
+                    task_id = task.task_id
+                    test_cmd = task.test_command
+
+                await run_workspace_task(
+                    workspace=workspace,
+                    issue_description=issue,
+                    task_id=task_id,
+                    test_command=test_cmd,
+                    mode=req.mode,
+                    retrieval_mode=req.retrieval_mode,
+                    store=store,
+                    approval_broker=broker,
+                    settings=cfg,
+                    run_id=run_id,
+                    event_sink=lambda ev: _publish_event(run_id, ev),
+                )
+            finally:
+                active_brokers.pop(run_id, None)
+                if tmp_dir is not None:
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+
+        bg = asyncio.create_task(_execute())
+        background_tasks.add(bg)
+        bg.add_done_callback(background_tasks.discard)
+        return {"run_id": run_id, "status": "running"}
+
+    @app.get("/api/runs")
+    async def list_runs(limit: int = 30) -> list[RunMetrics]:
+        return store.list_runs(limit=limit)
+
+    @app.get("/api/runs/{run_id}")
+    async def get_run_detail(run_id: str) -> dict[str, Any]:
+        run = store.get_run(run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail="Run not found")
+        spans = store.get_spans(run_id)
+        return {
+            "run": run.model_dump(mode="json"),
+            "spans": [s.model_dump(mode="json") for s in spans],
+        }
+
+    @app.get("/api/runs/{run_id}/events")
+    async def stream_run_events(run_id: str) -> EventSourceResponse:
+        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        for existing in run_history.get(run_id, []):
+            q.put_nowait(existing)
+        run_queues.setdefault(run_id, []).append(q)
+
+        async def _gen() -> AsyncIterator[dict[str, str]]:
+            try:
+                while True:
+                    event = await q.get()
+                    yield {
+                        "event": str(event.get("type", "message")),
+                        "data": json.dumps(event),
+                    }
+                    if event.get("type") in {"run_complete", "error"}:
+                        break
+            finally:
+                queues = run_queues.get(run_id, [])
+                if q in queues:
+                    queues.remove(q)
+
+        return EventSourceResponse(_gen())
+
+    @app.get("/api/approvals")
+    async def list_pending_approvals() -> list[ApprovalRequest]:
+        pending: list[ApprovalRequest] = []
+        for broker in active_brokers.values():
+            pending.extend(broker.list_pending())
+        return pending
+
+    @app.post("/api/approvals/{request_id}")
+    async def submit_approval(
+        request_id: str, payload: ApprovalDecisionPayload
+    ) -> dict[str, Any]:
+        for run_id, broker in active_brokers.items():
+            try:
+                decision = broker.submit_decision(
+                    request_id=request_id,
+                    approved=payload.approved,
+                    reviewer=payload.reviewer,
+                    comment=payload.comment,
+                )
+                _publish_event(
+                    run_id,
+                    {
+                        "type": "approval_decided",
+                        "run_id": run_id,
+                        "decision": decision.model_dump(mode="json"),
+                    },
+                )
+                return decision.model_dump(mode="json")
+            except KeyError:
+                continue
+        raise HTTPException(status_code=404, detail="Pending approval request not found")
+
+    @app.post("/api/benchmarks/ablate")
+    async def run_ablation(req: AblationRunRequest) -> dict[str, Any]:
+        tasks = list(builtin_tasks.values())[: req.limit]
+        report = await run_ablation_study(
+            tasks=tasks,
+            store=store,
+            settings=cfg,
+            concurrency=req.concurrency,
+        )
+        return {
+            "report": report.model_dump(mode="json"),
+            "markdown": render_ablation_markdown(report),
+        }
+
+    @app.get("/api/benchmarks/latest")
+    async def get_latest_ablation() -> dict[str, Any]:
+        report: AblationReport | None = store.get_latest_ablation_report()
+        if report is None:
+            return {"report": None, "markdown": ""}
+        return {
+            "report": report.model_dump(mode="json"),
+            "markdown": render_ablation_markdown(report),
+        }
+
+    return app
