@@ -33,6 +33,7 @@ class ForgeSettings(BaseSettings):
     hitl_line_threshold: int = 40
     db_path: Path = Path(".forge_runs/forge.db")
     trace_jsonl_path: Path = Path(".forge_runs/traces.jsonl")
+    otlp_endpoint: str | None = None
 
 
 @lru_cache(maxsize=1)

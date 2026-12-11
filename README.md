@@ -33,7 +33,7 @@ flowchart TD
    - Pauses execution via async queue (UI/API) or interactive CLI prompt whenever patch blast radius or risk score exceeds policy thresholds.
 4. **OpenTelemetry Observability & Failure Taxonomy** ([`observability/`](src/forge_agent/observability)):
    - Emits hierarchical OTel spans (`orchestrator -> planner/retriever/author/critic -> tool`) capturing per-step `prompt_tokens`, `completion_tokens`, `cost_usd`, latency, and failure codes (`context_miss`, `syntax_error`, `test_failure`, `hitl_rejected`, `guardrail_blocked`, `budget_exceeded`).
-   - Persists runs, spans, and ablation reports to SQLite + JSONL, streamed live over SSE to the web console.
+   - Persists runs, spans, and ablation reports to SQLite + JSONL, streamed live over SSE to the web console, and optionally exports spans to **Jaeger / OTLP** (`FORGE_OTLP_ENDPOINT`).
 5. **Resilient Multi-Provider Layer** ([`providers/`](src/forge_agent/providers)):
    - Supports OpenAI-compatible (`/chat/completions` — OpenAI, Gemini compat, Ollama, vLLM), Anthropic (`/v1/messages`), and a deterministic offline rule-guided solver (`replay-solver-v1`) for zero-cost CI and architecture ablations.
    - Exponential jittered retries on 429/5xx + sliding-threshold `CircuitBreaker`.
@@ -72,7 +72,7 @@ Measured via `python -m forge_agent.cli retrieval-eval`:
 ```bash
 cd forge-agent
 
-# 1. Lint, typecheck, diagnostics, and full test suite (24 tests)
+# 1. Lint, typecheck, diagnostics, and full test suite (26 tests)
 ruff check src tests
 mypy src
 python run.py doctor

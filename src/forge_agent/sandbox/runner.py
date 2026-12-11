@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Protocol
 
@@ -210,6 +214,35 @@ class DockerSandbox:
             duration_ms=duration_ms,
             backend=self.name,
         )
+
+
+@contextmanager
+def isolated_git_worktree(repo_root: Path) -> Iterator[Path]:
+    """Create a detached temporary git worktree for clean isolated repo testing."""
+    root = repo_root.resolve()
+    wt_dir = Path(tempfile.mkdtemp(prefix="forge_git_wt_"))
+    shutil.rmtree(wt_dir, ignore_errors=True)
+    added = False
+    try:
+        proc = subprocess.run(
+            ["git", "worktree", "add", "--detach", str(wt_dir), "HEAD"],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            raise SandboxUnavailableError(f"git worktree failed: {proc.stderr.strip()}")
+        added = True
+        yield wt_dir
+    finally:
+        if added:
+            subprocess.run(
+                ["git", "worktree", "remove", "--force", str(wt_dir)],
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+            )
+        shutil.rmtree(wt_dir, ignore_errors=True)
 
 
 def build_sandbox(backend: str = "local", docker_image: str = "python:3.11-slim") -> SandboxBackend:

@@ -92,6 +92,7 @@ async def run_workspace_task(
         store=active_store,
         jsonl_path=cfg.trace_jsonl_path if persist else None,
         event_sink=event_sink,
+        otlp_endpoint=cfg.otlp_endpoint,
     )
 
     started = time.perf_counter()

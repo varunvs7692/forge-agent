@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
@@ -74,10 +75,17 @@ def create_app(settings: ForgeSettings | None = None) -> FastAPI:
 
     app = FastAPI(
         title="Forge Agent",
-        version="0.1.0",
+        version="0.2.0",
         description=(
             "Production multi-agent coding pipeline with OTel tracing, HITL gate, and ablations."
         ),
+    )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
     )
 
     def _publish_event(run_id: str, event: dict[str, Any]) -> None:

@@ -31,7 +31,9 @@ class _CollectingExporter(SpanExporter):
             start_ns = otel_span.start_time or 0
             end_ns = otel_span.end_time or start_ns
             duration_ms = round(max(0, end_ns - start_ns) / 1_000_000.0, 3)
-            ctx = otel_span.get_span_context()  # type: ignore[no-untyped-call]
+            ctx = otel_span.get_span_context()
+            trace_id_val = ctx.trace_id if ctx is not None else 0
+            span_id_val = ctx.span_id if ctx is not None else 0
             parent = otel_span.parent
             raw_failure = str(attrs.get("forge.failure_mode", FailureMode.NONE.value))
             try:
@@ -49,8 +51,8 @@ class _CollectingExporter(SpanExporter):
 
             self.records.append(
                 SpanRecord(
-                    trace_id=f"{ctx.trace_id:032x}",
-                    span_id=f"{ctx.span_id:016x}",
+                    trace_id=f"{trace_id_val:032x}",
+                    span_id=f"{span_id_val:016x}",
                     parent_span_id=f"{parent.span_id:016x}" if parent else None,
                     run_id=str(attrs.get("forge.run_id", "unknown")),
                     name=otel_span.name,
@@ -111,6 +113,7 @@ class RunTracer:
         store: TelemetryStore | None = None,
         jsonl_path: Path | None = None,
         event_sink: Callable[[dict[str, Any]], None] | None = None,
+        otlp_endpoint: str | None = None,
     ) -> None:
         self.run_id = run_id
         self.store = store
@@ -119,6 +122,14 @@ class RunTracer:
         self._exporter = _CollectingExporter()
         self._provider = TracerProvider()
         self._provider.add_span_processor(SimpleSpanProcessor(self._exporter))
+        if otlp_endpoint:
+            from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
+                OTLPSpanExporter,
+            )
+
+            self._provider.add_span_processor(
+                SimpleSpanProcessor(OTLPSpanExporter(endpoint=otlp_endpoint))
+            )
         self._tracer = self._provider.get_tracer("forge_agent")
 
     @property
