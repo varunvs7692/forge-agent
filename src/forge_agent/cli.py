@@ -21,9 +21,10 @@ from forge_agent.core.models import AgentMode, ApprovalDecision, ApprovalRequest
 from forge_agent.evals.retrieval_eval import evaluate_code_retrieval
 from forge_agent.evals.runner import evaluate_suite, render_ablation_markdown, run_ablation_study
 from forge_agent.evals.security_eval import run_security_eval
-from forge_agent.evals.swebench import load_swebench_jsonl
+from forge_agent.evals.swebench import fetch_swebench_lite, load_swebench_jsonl
 from forge_agent.evals.tasks import get_builtin_tasks
 from forge_agent.observability.store import TelemetryStore
+from forge_agent.retrieval.treesitter_map import build_polyglot_pagerank_map
 from forge_agent.sandbox.hitl import ApprovalBroker, ApprovalPolicy
 
 app = typer.Typer(name="forge", help="Forge Agent CLI: coding pipeline, evals, ablations, and UI.")
@@ -45,21 +46,11 @@ async def _cli_hitl_prompt(req: ApprovalRequest) -> ApprovalDecision:
 
 @app.command()
 def run(
-    task: Annotated[
-        str, typer.Option(help="Builtin task ID to run.")
-    ] = "task_08_currency_ledger",
-    workspace: Annotated[
-        Path | None, typer.Option(help="Optional local repository path.")
-    ] = None,
-    issue: Annotated[
-        str, typer.Option(help="Issue description when using --workspace.")
-    ] = "",
-    test_cmd: Annotated[
-        str, typer.Option(help="Verification command.")
-    ] = "pytest -q",
-    mode: Annotated[
-        AgentMode, typer.Option(help="Agent pipeline mode.")
-    ] = AgentMode.MULTI_AGENT,
+    task: Annotated[str, typer.Option(help="Builtin task ID to run.")] = "task_08_currency_ledger",
+    workspace: Annotated[Path | None, typer.Option(help="Optional local repository path.")] = None,
+    issue: Annotated[str, typer.Option(help="Issue description when using --workspace.")] = "",
+    test_cmd: Annotated[str, typer.Option(help="Verification command.")] = "pytest -q",
+    mode: Annotated[AgentMode, typer.Option(help="Agent pipeline mode.")] = AgentMode.MULTI_AGENT,
     retrieval: Annotated[
         RetrievalMode | None, typer.Option(help="Override retrieval strategy.")
     ] = None,
@@ -88,9 +79,7 @@ def run(
         else:
             tasks = {t.task_id: t for t in get_builtin_tasks()}
             if task not in tasks:
-                raise typer.BadParameter(
-                    f"Unknown task {task!r}. Available: {', '.join(tasks)}"
-                )
+                raise typer.BadParameter(f"Unknown task {task!r}. Available: {', '.join(tasks)}")
             metrics, spans = await run_benchmark_task(
                 task=tasks[task],
                 mode=mode,
@@ -127,12 +116,8 @@ def eval_cmd(
     repos_root: Annotated[
         Path | None, typer.Option(help="Directory of checked-out SWE-bench repos.")
     ] = None,
-    limit: Annotated[
-        int, typer.Option(help="Maximum tasks to evaluate.")
-    ] = 12,
-    concurrency: Annotated[
-        int, typer.Option(help="Max concurrent task sandboxes.")
-    ] = 3,
+    limit: Annotated[int, typer.Option(help="Maximum tasks to evaluate.")] = 12,
+    concurrency: Annotated[int, typer.Option(help="Max concurrent task sandboxes.")] = 3,
 ) -> None:
     """Evaluate an agent mode on the builtin suite or SWE-bench JSONL tasks."""
     settings = get_settings()
@@ -175,15 +160,9 @@ def eval_cmd(
 
 @app.command()
 def ablate(
-    limit: Annotated[
-        int, typer.Option(help="Number of benchmark tasks per arm.")
-    ] = 12,
-    concurrency: Annotated[
-        int, typer.Option(help="Concurrent sandboxes per arm.")
-    ] = 3,
-    out: Annotated[
-        Path | None, typer.Option(help="Optional path to save Markdown report.")
-    ] = None,
+    limit: Annotated[int, typer.Option(help="Number of benchmark tasks per arm.")] = 12,
+    concurrency: Annotated[int, typer.Option(help="Concurrent sandboxes per arm.")] = 3,
+    out: Annotated[Path | None, typer.Option(help="Optional path to save Markdown report.")] = None,
 ) -> None:
     """Run the 4-arm ablation study comparing single-agent, BM25, no-critic, and full pipeline."""
     settings = get_settings()
@@ -207,12 +186,8 @@ def ablate(
 
 @app.command()
 def traces(
-    run_id: Annotated[
-        str | None, typer.Option(help="Inspect spans for a specific run ID.")
-    ] = None,
-    limit: Annotated[
-        int, typer.Option(help="Number of recent runs to list.")
-    ] = 10,
+    run_id: Annotated[str | None, typer.Option(help="Inspect spans for a specific run ID.")] = None,
+    limit: Annotated[int, typer.Option(help="Number of recent runs to list.")] = 10,
 ) -> None:
     """Inspect persisted runs and OpenTelemetry spans."""
     settings = get_settings()
@@ -320,6 +295,32 @@ def doctor() -> None:
     table.add_row("Configured Provider", f"{settings.provider} ({settings.model})")
     table.add_row("Telemetry DB", f"[green]OK[/green] ({settings.db_path}, {runs_count} runs)")
     console.print(table)
+
+
+@app.command("repo-map")
+def repo_map_cmd(
+    workspace: Annotated[Path, typer.Argument(help="Repository path to map.")] = Path("."),
+) -> None:
+    """Build Tree-sitter polyglot symbol graph + NetworkX PageRank centrality."""
+    pmap = build_polyglot_pagerank_map(workspace)
+    console.print(
+        f"[cyan]Languages:[/cyan] {pmap.languages_detected} | "
+        f"[cyan]Files:[/cyan] {len(pmap.symbols_by_file)} | "
+        f"[cyan]Cross-file edges:[/cyan] {len(pmap.edges)}"
+    )
+    ranked = sorted(pmap.pagerank_scores.items(), key=lambda kv: -kv[1])[:8]
+    for path, score in ranked:
+        console.print(f"- {path}: pagerank={score:.5f}")
+
+
+@app.command("swebench-lite")
+def swebench_lite_cmd(
+    limit: Annotated[int, typer.Option(help="Number of SWE-bench_Lite tasks to fetch.")] = 5,
+) -> None:
+    """Fetch verified princeton-nlp/SWE-bench_Lite tasks live from HuggingFace."""
+    tasks = fetch_swebench_lite(limit=limit)
+    for t in tasks:
+        console.print(f"[cyan]{t.task_id}[/cyan] ({t.category}): {t.title}")
 
 
 @app.command()

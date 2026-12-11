@@ -58,3 +58,35 @@ def load_swebench_jsonl(
                 )
             )
     return tasks
+
+
+def fetch_swebench_lite(
+    limit: int = 8,
+    offset: int = 0,
+    cache_path: Path | None = None,
+) -> list[BenchmarkTask]:
+    """Fetch real verified princeton-nlp/SWE-bench_Lite tasks via HF Datasets Server API."""
+    import httpx
+
+    target = cache_path or (Path.home() / ".cache" / "forge-agent" / "swebench_lite.jsonl")
+    if target.exists() and target.stat().st_size > 0:
+        cached = load_swebench_jsonl(target, limit=limit)
+        if len(cached) >= min(limit, 1):
+            return cached
+
+    url = (
+        "https://datasets-server.huggingface.co/rows"
+        f"?dataset=princeton-nlp%2FSWE-bench_Lite&config=default&split=test"
+        f"&offset={offset}&length={limit}"
+    )
+    with httpx.Client(timeout=30.0) as client:
+        resp = client.get(url)
+        resp.raise_for_status()
+        payload = resp.json()
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("w", encoding="utf-8") as fh:
+        for item in payload.get("rows", []):
+            row = item.get("row", {})
+            fh.write(json.dumps(row) + "\n")
+    return load_swebench_jsonl(target, limit=limit)

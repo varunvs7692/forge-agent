@@ -14,6 +14,7 @@ from forge_agent.agents.best_of_n import run_best_of_n_swarm
 from forge_agent.agents.multi_agent import run_multi_agent
 from forge_agent.agents.single_agent import run_single_agent
 from forge_agent.agents.tools import ToolRegistry
+from forge_agent.agents.tree_search import run_mcts_tree_search
 from forge_agent.core.config import ForgeSettings, get_settings
 from forge_agent.core.models import (
     AgentMode,
@@ -77,9 +78,7 @@ async def run_workspace_task(
     active_provider = provider or build_provider(cfg)
     active_sandbox = sandbox or build_sandbox(cfg.sandbox_backend, cfg.docker_image)
     active_store = (
-        store
-        if store is not None
-        else (TelemetryStore(cfg.db_path) if persist else None)
+        store if store is not None else (TelemetryStore(cfg.db_path) if persist else None)
     )
     broker = approval_broker or ApprovalBroker(
         ApprovalPolicy(
@@ -123,6 +122,16 @@ async def run_workspace_task(
         try:
             if mode == AgentMode.BEST_OF_N:
                 outcome, swarm_files, swarm_diff = await run_best_of_n_swarm(
+                    workspace=workspace,
+                    issue_description=issue_description,
+                    test_command=test_command,
+                    provider=active_provider,
+                    sandbox=active_sandbox,
+                    tracer=tracer,
+                    cfg=cfg,
+                )
+            elif mode == AgentMode.MCTS_TREE_SEARCH:
+                outcome, swarm_files, swarm_diff, _mcts_nodes = await run_mcts_tree_search(
                     workspace=workspace,
                     issue_description=issue_description,
                     test_command=test_command,

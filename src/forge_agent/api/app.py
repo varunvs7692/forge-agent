@@ -27,8 +27,10 @@ from forge_agent.core.models import (
     RunMetrics,
 )
 from forge_agent.evals.runner import render_ablation_markdown, run_ablation_study
+from forge_agent.evals.swebench import fetch_swebench_lite
 from forge_agent.evals.tasks import get_builtin_tasks
 from forge_agent.observability.store import TelemetryStore
+from forge_agent.retrieval.treesitter_map import build_polyglot_pagerank_map
 from forge_agent.sandbox.hitl import ApprovalBroker, ApprovalPolicy
 
 STATIC_INDEX = Path(__file__).parent / "static" / "index.html"
@@ -247,9 +249,7 @@ def create_app(settings: ForgeSettings | None = None) -> FastAPI:
         return pending
 
     @app.post("/api/approvals/{request_id}")
-    async def submit_approval(
-        request_id: str, payload: ApprovalDecisionPayload
-    ) -> dict[str, Any]:
+    async def submit_approval(request_id: str, payload: ApprovalDecisionPayload) -> dict[str, Any]:
         for run_id, broker in active_brokers.items():
             try:
                 decision = broker.submit_decision(
@@ -293,6 +293,32 @@ def create_app(settings: ForgeSettings | None = None) -> FastAPI:
         return {
             "report": report.model_dump(mode="json"),
             "markdown": render_ablation_markdown(report),
+        }
+
+    @app.get("/api/polyglot-map")
+    async def polyglot_map(workspace_path: str = ".") -> dict[str, Any]:
+        pmap = build_polyglot_pagerank_map(Path(workspace_path))
+        top_ranked = sorted(pmap.pagerank_scores.items(), key=lambda kv: -kv[1])[:12]
+        return {
+            "languages": pmap.languages_detected,
+            "files_indexed": len(pmap.symbols_by_file),
+            "cross_file_edges": len(pmap.edges),
+            "top_pagerank": [{"path": p, "score": s} for p, s in top_ranked],
+        }
+
+    @app.get("/api/swebench-lite")
+    async def swebench_lite_endpoint(limit: int = 6) -> dict[str, Any]:
+        tasks = fetch_swebench_lite(limit=min(limit, 15))
+        return {
+            "count": len(tasks),
+            "tasks": [
+                {
+                    "task_id": t.task_id,
+                    "repo": t.category,
+                    "description": t.description[:280],
+                }
+                for t in tasks
+            ],
         }
 
     return app
