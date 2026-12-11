@@ -10,6 +10,8 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
+from forge_agent.sandbox.ast_critic import analyze_patch_ast
+
 SENSITIVE_PATH_PATTERNS = (
     ".env",
     ".git/",
@@ -184,6 +186,12 @@ def inspect_patch_safety(
     if lines_changed > 40:
         reasons.append("large_blast_radius")
         risk = max(risk, 0.65)
+
+    if path.endswith(".py") and syntax_valid:
+        ast_report = analyze_patch_ast(old_content, new_content)
+        for issue in ast_report.issues:
+            reasons.append(issue)
+            risk = max(risk, 0.6)
 
     return PatchAssessment(
         path=path,

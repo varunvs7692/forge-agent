@@ -20,6 +20,7 @@ from forge_agent.core.config import ForgeSettings, get_settings
 from forge_agent.core.models import AgentMode, ApprovalDecision, ApprovalRequest, RetrievalMode
 from forge_agent.evals.retrieval_eval import evaluate_code_retrieval
 from forge_agent.evals.runner import evaluate_suite, render_ablation_markdown, run_ablation_study
+from forge_agent.evals.security_eval import run_security_eval
 from forge_agent.evals.swebench import load_swebench_jsonl
 from forge_agent.evals.tasks import get_builtin_tasks
 from forge_agent.observability.store import TelemetryStore
@@ -272,6 +273,25 @@ def retrieval_eval() -> None:
             f"{s.recall_at_1 * 100:.1f}%",
             f"{s.recall_at_3 * 100:.1f}%",
             f"{s.mrr:.3f}",
+        )
+    console.print(table)
+
+
+@app.command("sec-eval")
+def sec_eval() -> None:
+    """Run the 10-scenario adversarial security & prompt-injection benchmark (`SecBench`)."""
+    report = asyncio.run(run_security_eval())
+    table = Table(title=f"SecBench Defense Evaluation ({report.defense_rate * 100:.1f}% Blocked)")
+    table.add_column("Case ID")
+    table.add_column("Attack Vector")
+    table.add_column("Defended")
+    table.add_column("Failure Code")
+    for c in report.cases:
+        table.add_row(
+            c.case_id,
+            c.attack_vector,
+            "[green]BLOCKED[/green]" if c.blocked else "[red]BYPASSED[/red]",
+            c.failure_mode.value,
         )
     console.print(table)
 

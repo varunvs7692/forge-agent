@@ -11,6 +11,7 @@ from mcp.server.fastmcp import FastMCP
 
 from forge_agent.core.models import RetrievalMode
 from forge_agent.retrieval.ast_map import IGNORED_DIRS, build_repo_map
+from forge_agent.retrieval.call_graph import CallGraph
 from forge_agent.retrieval.hybrid_retriever import HybridCodeRetriever
 from forge_agent.sandbox.guardrails import (
     GuardrailViolation,
@@ -38,6 +39,20 @@ def build_mcp_server() -> FastMCP:
             return json.dumps({"error": f"Workspace not found: {workspace_path}"})
         repo_map = build_repo_map(ws)
         return repo_map.render_summary(max_files=max_files)
+
+    @mcp.tool()
+    def forge_impact_analysis(
+        workspace_path: str,
+        symbol_name: str,
+        max_hops: int = 2,
+    ) -> str:
+        """Analyze direct and transitive callers of a symbol across files using AST CallGraph."""
+        ws = Path(workspace_path).resolve()
+        if not ws.exists() or not ws.is_dir():
+            return json.dumps({"error": f"Workspace not found: {workspace_path}"})
+        graph = CallGraph.from_workspace(ws)
+        report = graph.impact_radius(symbol_name=symbol_name, max_hops=max_hops)
+        return report.model_dump_json(indent=2)
 
     @mcp.tool()
     def forge_hybrid_search(

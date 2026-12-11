@@ -20,14 +20,15 @@ flowchart TD
 
 ## Production Engineering Highlights
 
-1. **AST Repo Map + Hybrid RRF Retrieval + Token Budgeting** ([`retrieval/`](src/forge_agent/retrieval)):
-   - Parses Python modules via stdlib `ast` into class/function signatures and reverse import dependency graphs.
+1. **AST Repo Map, Call-Graph Impact & Hybrid RRF Retrieval** ([`retrieval/`](src/forge_agent/retrieval)):
+   - Parses Python modules via stdlib `ast` into class/function signatures, reverse import dependencies, and 2-hop upstream caller `CallGraph` impact radius ([`call_graph.py`](src/forge_agent/retrieval/call_graph.py)).
    - Fuses **Okapi BM25** + **TF-IDF/SVD Dense Cosine Vectors** via **Reciprocal Rank Fusion ($k=60$)** + AST symbol/dependency boost.
    - Packs highest-signal code strictly within `max_context_tokens`.
-2. **Defense-in-Depth Sandbox & Security Guardrails** ([`sandbox/`](src/forge_agent/sandbox)):
+2. **Defense-in-Depth Sandbox, AST Critic & Security Benchmark (`SecBench`)** ([`sandbox/`](src/forge_agent/sandbox), [`security_eval.py`](src/forge_agent/evals/security_eval.py)):
    - Workspace path confinement blocking traversal (`..`), absolute paths, and secret files (`.env`, `.pem`, `.key`, `.git/`).
    - Strict command allowlisting (`pytest`, `python -m pytest/unittest`, `ruff check`, `mypy`) rejecting shell chaining (`&&`, `|`, `;`).
-   - Pre-apply Python `ast.parse` syntax validation, test-file tamper prevention, secret pattern scanning, and environment-scrubbed subprocess or hardened Docker (`--network=none --cap-drop=ALL --memory=512m`) execution.
+   - Pre-apply Python `ast.parse` syntax validation, AST cyclomatic complexity & anti-pattern checks ([`ast_critic.py`](src/forge_agent/sandbox/ast_critic.py)), test-file tamper prevention, secret scanning, and `LocalWorktreeSandbox` or hardened `DockerSandbox`.
+   - `forge sec-eval` verifies **10/10 (100.0%)** adversarial prompt-injection and escape attacks blocked.
 3. **Human-in-the-Loop (HITL) Approval Gate** ([`hitl.py`](src/forge_agent/sandbox/hitl.py)):
    - Pauses execution via async queue (UI/API) or interactive CLI prompt whenever patch blast radius or risk score exceeds policy thresholds.
 4. **OpenTelemetry Observability & Failure Taxonomy** ([`observability/`](src/forge_agent/observability)):
@@ -37,7 +38,7 @@ flowchart TD
    - Supports OpenAI-compatible (`/chat/completions` — OpenAI, Gemini compat, Ollama, vLLM), Anthropic (`/v1/messages`), and a deterministic offline rule-guided solver (`replay-solver-v1`) for zero-cost CI and architecture ablations.
    - Exponential jittered retries on 429/5xx + sliding-threshold `CircuitBreaker`.
 6. **Model Context Protocol (MCP) Server & Best-of-N Verification Swarm** ([`mcp_server.py`](src/forge_agent/mcp_server.py), [`best_of_n.py`](src/forge_agent/agents/best_of_n.py)):
-   - Exposes `forge_repo_map`, `forge_hybrid_search`, `forge_safe_read`, and non-destructive `forge_verify_patch` over `FastMCP` stdio transport (`forge mcp`).
+   - Exposes `forge_repo_map`, `forge_impact_analysis`, `forge_hybrid_search`, `forge_safe_read`, and non-destructive `forge_verify_patch` over `FastMCP` stdio transport (`forge mcp`).
    - `AgentMode.BEST_OF_N` launches 3 diverse candidate trajectories in isolated temp copies concurrently and selects the highest-utility passing minimal patch.
 
 ## Measured 4-Arm Ablation Benchmark (`forge-bench-v1`, 12 Multi-File Tasks)
@@ -71,11 +72,12 @@ Measured via `python -m forge_agent.cli retrieval-eval`:
 ```bash
 cd forge-agent
 
-# 1. Lint, typecheck, diagnostics, and full test suite (21 tests)
+# 1. Lint, typecheck, diagnostics, and full test suite (24 tests)
 ruff check src tests
 mypy src
 python run.py doctor
 python run.py retrieval-eval
+python run.py sec-eval
 pytest -v
 
 # 2. Run single task or Best-of-N swarm (with optional HITL approval gate)
