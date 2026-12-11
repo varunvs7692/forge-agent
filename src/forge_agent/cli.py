@@ -303,6 +303,14 @@ def doctor() -> None:
 
 
 @app.command()
+def mcp() -> None:
+    """Start Forge Agent as a Model Context Protocol (MCP) stdio server."""
+    from forge_agent.mcp_server import main as run_mcp
+
+    run_mcp()
+
+
+@app.command()
 def serve(
     host: Annotated[str, typer.Option(help="Bind host.")] = "127.0.0.1",
     port: Annotated[int, typer.Option(help="Bind port.")] = 8000,

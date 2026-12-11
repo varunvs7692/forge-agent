@@ -23,6 +23,7 @@ dependencies = [
     "opentelemetry-api>=1.28.0",
     "opentelemetry-sdk>=1.28.0",
     "sse-starlette>=2.1.0",
+    "mcp>=1.0.0",
 ]
 
 [project.optional-dependencies]

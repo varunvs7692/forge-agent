@@ -10,6 +10,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from forge_agent.agents.best_of_n import run_best_of_n_swarm
 from forge_agent.agents.multi_agent import run_multi_agent
 from forge_agent.agents.single_agent import run_single_agent
 from forge_agent.agents.tools import ToolRegistry
@@ -116,8 +117,20 @@ async def run_workspace_task(
             "llm.model": active_provider.model,
         },
     ) as root_span:
+        swarm_files: list[str] | None = None
+        swarm_diff: str | None = None
         try:
-            if mode == AgentMode.SINGLE_AGENT:
+            if mode == AgentMode.BEST_OF_N:
+                outcome, swarm_files, swarm_diff = await run_best_of_n_swarm(
+                    workspace=workspace,
+                    issue_description=issue_description,
+                    test_command=test_command,
+                    provider=active_provider,
+                    sandbox=active_sandbox,
+                    tracer=tracer,
+                    cfg=cfg,
+                )
+            elif mode == AgentMode.SINGLE_AGENT:
                 outcome = await run_single_agent(
                     issue_description=issue_description,
                     test_command=test_command,
@@ -201,8 +214,8 @@ async def run_workspace_task(
         latency_ms=elapsed_ms,
         steps=outcome.steps,
         repairs=outcome.repairs,
-        files_modified=sorted(tools.modified_files),
-        diff=tools.build_cumulative_diff(),
+        files_modified=swarm_files if swarm_files is not None else sorted(tools.modified_files),
+        diff=swarm_diff if swarm_diff is not None else tools.build_cumulative_diff(),
         final_summary=outcome.summary,
         test_output=final_test.combined_output,
         error=outcome.error,

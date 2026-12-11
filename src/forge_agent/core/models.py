@@ -16,6 +16,7 @@ class AgentMode(StrEnum):
     MULTI_AGENT = "multi_agent"
     MULTI_AGENT_NO_CRITIC = "multi_agent_no_critic"
     MULTI_AGENT_BM25 = "multi_agent_bm25"
+    BEST_OF_N = "best_of_n"
 
 
 class RetrievalMode(StrEnum):
