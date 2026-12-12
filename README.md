@@ -154,3 +154,11 @@ forge ablate --out BENCHMARK.md
 # 6. Start FastAPI + SSE Live Trace & Diff Dashboard (http://127.0.0.1:8000)
 forge serve --port 8000
 ```
+
+## What This Proves / What This Does NOT Prove
+
+| What Is Proven (Verified Locally) | What Is NOT Proven Here |
+|---|---|
+| End-to-end sandboxed agent loop, MCTS UCB1 reflexion, Best-of-N swarm, HITL gating, OTel spans, and `SecBench` (**10/10** attacks blocked). | A full 300-task `SWE-bench_Lite` patch-generation pass rate with a frontier API model (`Claude Haiku` / `GPT-4o-mini`); the 12-task ablation ran against offline `replay-solver-v1` (plus `SmolLM2-135M` local HF provider tests). |
+| Real polyglot `tree-sitter` + PageRank RepoMap and real cloned `pallets/flask` localization (`100% R@5`, `0.528 MRR`) without mocks. | Live hardened Docker (`--network=none`) container execution or live Jaeger OTLP ingestion (`Docker Desktop` daemon was offline on this host). |
+| Standalone `forge` CLI (`locate`, `audit --strict`, `mcp-config`), 7-tool MCP server, Bearer auth, rate limiting, and `/metrics`. | Hosted GitHub Actions workflow execution (CI spec sits in [`ci/github-actions.yml`](ci/github-actions.yml) with `@pytest.mark.slow` filtering until `workflow` token scope is granted). |

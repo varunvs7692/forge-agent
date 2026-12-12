@@ -83,6 +83,7 @@ forge_agent = ["api/static/*.html"]
 testpaths = ["tests"]
 asyncio_mode = "auto"
 pythonpath = ["src"]
+markers = ["slow: tests requiring HuggingFace downloads or external git/network access"]
 
 [tool.ruff]
 line-length = 100

@@ -22,7 +22,7 @@ jobs:
         run: ruff check src tests
       - name: Typecheck with mypy
         run: mypy src
-      - name: Run pytest suite
-        run: pytest -q --cov=forge_agent --cov-report=term-missing
+      - name: Run fast CI pytest suite
+        run: pytest -m "not slow" -q --cov=forge_agent --cov-report=term-missing
       - name: Smoke test 4-arm ablation benchmark
         run: forge ablate --limit 4

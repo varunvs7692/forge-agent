@@ -15,6 +15,7 @@ from forge_agent.retrieval.hybrid_retriever import HybridCodeRetriever
 from forge_agent.retrieval.treesitter_map import build_polyglot_pagerank_map
 
 
+@pytest.mark.slow
 def test_polyglot_treesitter_pagerank_and_neural_rerank(tmp_path: Path) -> None:
     (tmp_path / "billing.py").write_text(
         "class InvoiceLedger:\n    def settle_invoice(self, amount: int) -> int:\n"
@@ -37,6 +38,7 @@ def test_polyglot_treesitter_pagerank_and_neural_rerank(tmp_path: Path) -> None:
     assert hits[0].path == "billing.py"
 
 
+@pytest.mark.slow
 @pytest.mark.asyncio
 async def test_mcts_tree_search_and_local_hf_provider() -> None:
     tasks = {t.task_id: t for t in get_builtin_tasks()}
@@ -55,6 +57,7 @@ async def test_mcts_tree_search_and_local_hf_provider() -> None:
     assert resp.usage.completion_tokens > 0
 
 
+@pytest.mark.slow
 def test_live_swebench_lite_fetch(tmp_path: Path) -> None:
     tasks = fetch_swebench_lite(limit=3, cache_path=tmp_path / "swe.jsonl")
     assert len(tasks) == 3
@@ -62,6 +65,7 @@ def test_live_swebench_lite_fetch(tmp_path: Path) -> None:
     assert len(tasks[0].description) > 20
 
 
+@pytest.mark.slow
 def test_real_cloned_swebench_localization() -> None:
     rows = evaluate_swebench_localization(
         repos=("pallets/flask",),
