@@ -1,0 +1,159 @@
+"""Production Bearer Auth, Token-Bucket Rate Limiter, and Prometheus /metrics exposition."""
+
+from __future__ import annotations
+
+import hmac
+import threading
+import time
+from collections import defaultdict, deque
+
+from fastapi import Request, Response
+from fastapi.responses import JSONResponse, PlainTextResponse
+from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
+
+
+class PrometheusMetricsRegistry:
+    """Thread-safe Prometheus OpenMetrics registry for HTTP requests, latency, and blocks."""
+
+    def __init__(self, service_name: str) -> None:
+        self.service_name = service_name
+        self._lock = threading.Lock()
+        self._requests_by_status: dict[tuple[str, str, int], int] = defaultdict(int)
+        self._duration_sum = 0.0
+        self._duration_count = 0
+        self._buckets = [0.01, 0.05, 0.2, 1.0, 5.0]
+        self._bucket_counts = [0] * (len(self._buckets) + 1)
+        self.auth_rejections = 0
+        self.rate_limited = 0
+
+    def observe_request(self, method: str, path: str, status: int, duration_sec: float) -> None:
+        """Record one completed HTTP request."""
+        with self._lock:
+            self._requests_by_status[(method, path, status)] += 1
+            self._duration_sum += duration_sec
+            self._duration_count += 1
+            placed = False
+            for idx, bound in enumerate(self._buckets):
+                if duration_sec <= bound:
+                    self._bucket_counts[idx] += 1
+                    placed = True
+                    break
+            if not placed:
+                self._bucket_counts[-1] += 1
+
+    def render_prometheus(self, extra_gauges: dict[str, float | int] | None = None) -> str:
+        """Format counters and histogram buckets in Prometheus text exposition 0.0.4."""
+        lines = [
+            f"# HELP http_requests_total Total HTTP requests handled by {self.service_name}",
+            "# TYPE http_requests_total counter",
+        ]
+        with self._lock:
+            for (method, path, status), cnt in sorted(self._requests_by_status.items()):
+                lines.append(
+                    f'http_requests_total{{service="{self.service_name}",method="{method}",'
+                    f'path="{path}",status="{status}"}} {cnt}'
+                )
+            lines.extend(
+                [
+                    "# HELP http_request_duration_seconds HTTP latency histogram",
+                    "# TYPE http_request_duration_seconds histogram",
+                ]
+            )
+            cum = 0
+            for bound, bcnt in zip(self._buckets, self._bucket_counts[:-1], strict=True):
+                cum += bcnt
+                lines.append(
+                    f'http_request_duration_seconds_bucket{{service="{self.service_name}",'
+                    f'le="{bound}"}} {cum}'
+                )
+            cum += self._bucket_counts[-1]
+            lines.append(
+                f'http_request_duration_seconds_bucket{{service="{self.service_name}",'
+                f'le="+Inf"}} {cum}'
+            )
+            lines.append(
+                f'http_request_duration_seconds_sum{{service="{self.service_name}"}} '
+                f"{self._duration_sum:.6f}"
+            )
+            lines.append(
+                f'http_request_duration_seconds_count{{service="{self.service_name}"}} '
+                f"{self._duration_count}"
+            )
+            lines.append(
+                f'security_auth_rejections_total{{service="{self.service_name}"}} '
+                f"{self.auth_rejections}"
+            )
+            lines.append(
+                f'security_rate_limited_total{{service="{self.service_name}"}} {self.rate_limited}'
+            )
+        if extra_gauges:
+            for key, val in sorted(extra_gauges.items()):
+                lines.append(f"# TYPE {key} gauge")
+                lines.append(f'{key}{{service="{self.service_name}"}} {val}')
+        return "\n".join(lines) + "\n"
+
+
+class SecurityAndMetricsMiddleware(BaseHTTPMiddleware):
+    """Enforces optional Bearer API-key Auth, sliding-window rate limits, and Prometheus stats."""
+
+    def __init__(
+        self,
+        app: object,
+        registry: PrometheusMetricsRegistry,
+        api_key: str | None = None,
+        rate_limit_rpm: int = 240,
+    ) -> None:
+        super().__init__(app)  # type: ignore[arg-type]
+        self.registry = registry
+        self.api_key = api_key
+        self.rate_limit_rpm = rate_limit_rpm
+        self._hits: dict[str, deque[float]] = defaultdict(deque)
+        self._rl_lock = threading.Lock()
+
+    async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
+        path = request.url.path
+        if path == "/metrics":
+            return PlainTextResponse(
+                self.registry.render_prometheus(),
+                media_type="text/plain; version=0.0.4",
+            )
+
+        if request.method != "OPTIONS" and path.startswith("/api/"):
+            if self.api_key:
+                auth_header = request.headers.get("authorization", "")
+                supplied = (
+                    auth_header[7:].strip()
+                    if auth_header.lower().startswith("bearer ")
+                    else request.headers.get("x-api-key", "").strip()
+                )
+                if not hmac.compare_digest(supplied, self.api_key):
+                    self.registry.auth_rejections += 1
+                    return JSONResponse(
+                        status_code=401,
+                        content={"detail": "Unauthorized: invalid or missing Bearer token"},
+                    )
+
+            client_key = request.client.host if request.client else "local"
+            now = time.monotonic()
+            with self._rl_lock:
+                q = self._hits[client_key]
+                while q and now - q[0] >= 60.0:
+                    q.popleft()
+                if len(q) >= self.rate_limit_rpm:
+                    self.registry.rate_limited += 1
+                    return JSONResponse(
+                        status_code=429,
+                        headers={"Retry-After": "60", "X-RateLimit-Remaining": "0"},
+                        content={"detail": "Rate limit exceeded"},
+                    )
+                q.append(now)
+                remaining = max(0, self.rate_limit_rpm - len(q))
+        else:
+            remaining = self.rate_limit_rpm
+
+        t0 = time.perf_counter()
+        response = await call_next(request)
+        elapsed = time.perf_counter() - t0
+        self.registry.observe_request(request.method, path, response.status_code, elapsed)
+        response.headers["X-RateLimit-Remaining"] = str(remaining)
+        return response

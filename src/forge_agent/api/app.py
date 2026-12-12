@@ -19,6 +19,10 @@ from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
 
 from forge_agent.agents.orchestrator import materialize_task_workspace, run_workspace_task
+from forge_agent.api.telemetry_middleware import (
+    PrometheusMetricsRegistry,
+    SecurityAndMetricsMiddleware,
+)
 from forge_agent.core.config import ForgeSettings, get_settings
 from forge_agent.core.models import (
     AblationReport,
@@ -78,10 +82,17 @@ def create_app(settings: ForgeSettings | None = None) -> FastAPI:
 
     app = FastAPI(
         title="Forge Agent",
-        version="0.2.0",
+        version="0.3.0",
         description=(
-            "Production multi-agent coding pipeline with OTel tracing, HITL gate, and ablations."
+            "Multi-agent coding pipeline with OTel, Prometheus, Auth/RateLimit, and HITL gates."
         ),
+    )
+    metrics_registry = PrometheusMetricsRegistry("forge-agent")
+    app.add_middleware(
+        SecurityAndMetricsMiddleware,
+        registry=metrics_registry,
+        api_key=cfg.api_key,
+        rate_limit_rpm=cfg.rate_limit_rpm,
     )
     app.add_middleware(
         CORSMiddleware,

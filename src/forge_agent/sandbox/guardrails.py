@@ -156,9 +156,7 @@ def inspect_patch_safety(
     blocked = False
     block_reason: str | None = None
 
-    if not allow_test_edits and (
-        Path(path).name.startswith("test_") or "/tests/" in f"/{path}"
-    ):
+    if not allow_test_edits and (Path(path).name.startswith("test_") or "/tests/" in f"/{path}"):
         blocked = True
         block_reason = "Modifying existing test files is blocked to prevent reward hacking."
         reasons.append("test_file_modification")
@@ -204,3 +202,21 @@ def inspect_patch_safety(
         block_reason=block_reason,
         unified_diff=diff,
     )
+
+
+_PII_REDACT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("EMAIL", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
+    ("TOKEN", re.compile(r"\b(?:sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16})\b")),
+    ("JWT", re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")),
+)
+
+
+def redact_pii(text: str) -> tuple[str, list[str]]:
+    """Redact emails, API keys, and JWT secrets from logs or prompts."""
+    hits: list[str] = []
+    cleaned = text
+    for label, pat in _PII_REDACT_PATTERNS:
+        if pat.search(cleaned):
+            hits.append(label)
+            cleaned = pat.sub(f"[REDACTED_{label}]", cleaned)
+    return cleaned, hits

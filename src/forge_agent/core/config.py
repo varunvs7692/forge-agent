@@ -34,6 +34,8 @@ class ForgeSettings(BaseSettings):
     db_path: Path = Path(".forge_runs/forge.db")
     trace_jsonl_path: Path = Path(".forge_runs/traces.jsonl")
     otlp_endpoint: str | None = None
+    api_key: str | None = None
+    rate_limit_rpm: int = 240
 
 
 @lru_cache(maxsize=1)

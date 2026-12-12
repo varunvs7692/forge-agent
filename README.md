@@ -1,6 +1,8 @@
 # Forge Agent — Benchmarked Multi-Agent Coding & Verification Pipeline
 
-A production-grade autonomous coding pipeline built in async Python without heavyweight orchestration wrappers. Combines **AST-aware Hybrid Code Retrieval (BM25 + Dense SVD + RRF)**, **Sandboxed Execution (isolated worktrees + hardened Docker runner)**, **Security Guardrails**, **Human-in-the-Loop (HITL) Approval Gates**, **OpenTelemetry Distributed Tracing**, **SWE-bench compatibility**, and an **Automated 4-Arm Ablation Harness**.
+![Live Forge Agent OTel Waterfall, Syntax Diff & Tree-sitter Console](docs/console_agents.png)
+
+A production-grade autonomous coding pipeline built in async Python without heavyweight orchestration wrappers. Combines **Polyglot Tree-sitter PageRank + Hybrid RRF Retrieval**, **Real Cloned `SWE-bench_Lite` Evaluation**, **UCB1 MCTS Tree Search**, **Sandboxed Execution (git worktrees + hardened Docker runner)**, **Bearer Auth + Rate-Limit + Prometheus `/metrics` (`telemetry_middleware.py`)**, **PII Redaction + SecBench Guardrails**, **HITL Approval Gates**, **OpenTelemetry Distributed Tracing**, and an **Automated 4-Arm Ablation Harness**.
 
 ## System Architecture
 
