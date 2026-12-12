@@ -7,6 +7,7 @@ name = "forge-agent"
 version = "0.1.0"
 description = "Production multi-agent coding and verification pipeline with sandboxed execution, OpenTelemetry tracing, HITL approvals, and automated ablation benchmarks."
 readme = "README.md"
+license = { text = "MIT" }
 requires-python = ">=3.11"
 dependencies = [
     "pydantic>=2.10.0",
