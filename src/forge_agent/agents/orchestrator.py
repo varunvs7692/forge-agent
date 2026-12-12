@@ -28,7 +28,9 @@ from forge_agent.observability.store import TelemetryStore
 from forge_agent.observability.tracer import RunTracer
 from forge_agent.providers.base import LLMProvider
 from forge_agent.providers.factory import build_provider
+from forge_agent.retrieval.ast_map import iter_repo_files
 from forge_agent.retrieval.hybrid_retriever import HybridCodeRetriever
+from forge_agent.sandbox.guardrails import PatchAssessment
 from forge_agent.sandbox.hitl import ApprovalBroker, ApprovalPolicy
 from forge_agent.sandbox.runner import SandboxBackend, build_sandbox
 
@@ -119,6 +121,12 @@ async def run_workspace_task(
     ) as root_span:
         swarm_files: list[str] | None = None
         swarm_diff: str | None = None
+        baseline_files: dict[str, bytes] = {}
+        if mode in {AgentMode.BEST_OF_N, AgentMode.MCTS_TREE_SEARCH} and broker.policy.require_hitl:
+            ws_root = workspace.resolve()
+            baseline_files = {
+                p.relative_to(ws_root).as_posix(): p.read_bytes() for p in iter_repo_files(ws_root)
+            }
         try:
             if mode == AgentMode.BEST_OF_N:
                 outcome, swarm_files, swarm_diff = await run_best_of_n_swarm(
@@ -164,6 +172,42 @@ async def run_workspace_task(
                     max_cost_usd=cfg.max_cost_usd,
                     max_context_tokens=cfg.max_context_tokens,
                 )
+            if (
+                mode in {AgentMode.BEST_OF_N, AgentMode.MCTS_TREE_SEARCH}
+                and broker.policy.require_hitl
+                and swarm_diff
+            ):
+                changed_lines = sum(
+                    1
+                    for line in swarm_diff.splitlines()
+                    if (line.startswith("+") or line.startswith("-"))
+                    and not line.startswith(("+++", "---"))
+                )
+                swarm_assessment = PatchAssessment(
+                    path=", ".join(swarm_files or ["workspace"]),
+                    syntax_valid=True,
+                    lines_changed=changed_lines,
+                    risk_score=round(min(1.0, changed_lines / 120.0), 3),
+                    risk_reasons=[f"{mode.value}_swarm_patch"],
+                    unified_diff=swarm_diff,
+                )
+                decision = await broker.request_approval(
+                    run_id=actual_run_id,
+                    assessment=swarm_assessment,
+                    reason=f"Swarm patch in {mode.value} mode requires HITL approval",
+                )
+                if not decision.approved:
+                    ws_root = workspace.resolve()
+                    for rel in swarm_files or []:
+                        target = (ws_root / rel).resolve()
+                        if rel in baseline_files:
+                            target.write_bytes(baseline_files[rel])
+                        elif target.exists():
+                            target.unlink()
+                    outcome.failure_mode = FailureMode.HITL_REJECTED
+                    outcome.summary = f"HITL rejected {mode.value} patch: {decision.comment}"
+                    swarm_files = []
+                    swarm_diff = ""
         except Exception as exc:
             elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
             root_span.mark_failure(FailureMode.PROVIDER_ERROR, str(exc))

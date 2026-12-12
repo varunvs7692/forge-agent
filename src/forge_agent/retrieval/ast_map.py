@@ -170,11 +170,12 @@ def iter_repo_files(workspace: Path, suffixes: set[str] | None = None) -> list[P
 
 def build_repo_map(workspace: Path) -> RepoMap:
     """Scan Python files in a workspace and build symbols + reverse dependency graph."""
+    ws = workspace.resolve()
     files: dict[str, FileSymbols] = {}
     module_to_path: dict[str, str] = {}
 
-    for path in iter_repo_files(workspace, {".py"}):
-        rel_path = path.relative_to(workspace).as_posix()
+    for path in iter_repo_files(ws, {".py"}):
+        rel_path = path.relative_to(ws).as_posix()
         try:
             content = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):

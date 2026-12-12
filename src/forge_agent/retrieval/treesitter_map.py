@@ -87,6 +87,7 @@ def _extract_name(node: Node, src: bytes) -> str:
 
 def build_polyglot_pagerank_map(workspace: Path) -> PolyglotRepoMap:
     """Parse Python, JS, and TS/TSX files via Tree-sitter and rank centrality with PageRank."""
+    ws = workspace.resolve()
     parsers: dict[str, Parser] = {
         lang_name: Parser(lang) for lang_name, lang in set(_LANG_BY_SUFFIX.values())
     }
@@ -95,7 +96,7 @@ def build_polyglot_pagerank_map(workspace: Path) -> PolyglotRepoMap:
     file_identifiers: dict[str, list[str]] = {}
     langs_seen: set[str] = set()
 
-    for path in iter_repo_files(workspace, set(_LANG_BY_SUFFIX.keys())):
+    for path in iter_repo_files(ws, set(_LANG_BY_SUFFIX.keys())):
         spec = _LANG_BY_SUFFIX.get(path.suffix.lower())
         if spec is None:
             continue
@@ -104,7 +105,7 @@ def build_polyglot_pagerank_map(workspace: Path) -> PolyglotRepoMap:
             raw = path.read_bytes()
         except OSError:
             continue
-        rel = path.relative_to(workspace).as_posix()
+        rel = path.relative_to(ws).as_posix()
         langs_seen.add(lang_name)
 
         tree = parsers[lang_name].parse(raw)

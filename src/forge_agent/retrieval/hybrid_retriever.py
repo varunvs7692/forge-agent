@@ -80,9 +80,9 @@ class HybridCodeRetriever:
     """Indexes repository files and supports grep, BM25, and Hybrid RRF+AST retrieval."""
 
     def __init__(self, workspace: Path, repo_map: RepoMap | None = None) -> None:
-        self.workspace = workspace
-        self.repo_map = repo_map or build_repo_map(workspace)
-        self.polyglot_map: PolyglotRepoMap = build_polyglot_pagerank_map(workspace)
+        self.workspace = workspace.resolve()
+        self.repo_map = repo_map or build_repo_map(self.workspace)
+        self.polyglot_map: PolyglotRepoMap = build_polyglot_pagerank_map(self.workspace)
         self.docs: list[_IndexedDoc] = []
         self._doc_freq: Counter[str] = Counter()
         self._avgdl: float = 1.0

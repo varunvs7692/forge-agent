@@ -138,3 +138,53 @@ async def test_mcp_polyglot_map_and_code_audit_tools(tmp_path: Path) -> None:
     audit_data = json.loads(_extract_mcp_text(audit_raw))
     assert audit_data["high_risk_count"] == 0
     assert audit_data["files_scanned"] == 2
+
+
+@pytest.mark.asyncio
+async def test_api_polyglot_map_relative_path_and_mcts_hitl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from forge_agent.agents.orchestrator import run_benchmark_task
+    from forge_agent.api.app import create_app
+    from forge_agent.core.config import ForgeSettings
+    from forge_agent.core.models import (
+        AgentMode,
+        ApprovalDecision,
+        ApprovalRequest,
+        FailureMode,
+    )
+    from forge_agent.evals.tasks import get_builtin_tasks
+    from forge_agent.sandbox.hitl import ApprovalBroker, ApprovalPolicy
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "demo.py").write_text("def ping() -> int:\n    return 1\n", encoding="utf-8")
+
+    client = TestClient(create_app(ForgeSettings(db_path=str(tmp_path / "forge.db"))))
+    resp = client.get("/api/polyglot-map")
+    assert resp.status_code == 200
+    assert resp.json()["files_indexed"] == 1
+
+    async def _reject(req: ApprovalRequest) -> ApprovalDecision:
+        return ApprovalDecision(
+            request_id=req.request_id,
+            approved=False,
+            reviewer="test",
+            comment="No swarm edits without review",
+        )
+
+    rejected_broker = ApprovalBroker(
+        policy=ApprovalPolicy(require_hitl=True, line_threshold=1),
+        auto_handler=_reject,
+    )
+    task = get_builtin_tasks()[0]
+    metrics, _ = await run_benchmark_task(
+        task=task,
+        mode=AgentMode.MCTS_TREE_SEARCH,
+        approval_broker=rejected_broker,
+        settings=ForgeSettings(db_path=str(tmp_path / "hitl.db")),
+    )
+    assert metrics.resolved is False
+    assert metrics.failure_mode == FailureMode.HITL_REJECTED
+    assert metrics.diff == ""
