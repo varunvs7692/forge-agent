@@ -111,7 +111,6 @@ def fetch_swebench_lite(
             row = item.get("row", {})
             fh.write(json.dumps(row) + "\n")
     return load_swebench_jsonl(target, limit=limit)
-<<<<<<< HEAD
 
 
 def extract_patch_files(patch_text: str) -> list[str]:
@@ -132,9 +131,7 @@ def fetch_swebench_tasks_for_repos(
     """Fetch real SWE-bench_Lite tasks filtered to compact production repos."""
     import httpx
 
-    target = cache_path or (
-        Path.home() / ".cache" / "forge-agent" / "swebench_lite_compact.jsonl"
-    )
+    target = cache_path or (Path.home() / ".cache" / "forge-agent" / "swebench_lite_compact.jsonl")
     if target.exists() and target.stat().st_size > 0:
         cached = [t for t in load_swebench_jsonl(target) if t.category in repos]
         if len(cached) >= min(limit, 1):
@@ -271,5 +268,3 @@ def evaluate_swebench_localization(
             )
         )
     return summaries
-=======
->>>>>>> 26d787dbd2b52f2b9caf41eabf878fc3c6eeaf3f

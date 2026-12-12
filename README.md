@@ -41,6 +41,7 @@ flowchart TD
    - Exposes `forge_repo_map`, `forge_impact_analysis`, `forge_hybrid_search`, `forge_safe_read`, and non-destructive `forge_verify_patch` over `FastMCP` stdio transport (`forge mcp`).
    - `AgentMode.MCTS_TREE_SEARCH` explores candidate patches across hybrid/neural/BM25 nodes via **UCB1 selection**, expanding child branches with sandbox stderr reflexion traces when tests fail.
    - `forge swebench-lite` / `/api/swebench-lite` pulls verified `princeton-nlp/SWE-bench_Lite` instances directly from HuggingFace (`astropy__astropy-12907`, `astropy__astropy-14182`, `astropy__astropy-14365`).
+   - `forge swebench-localize` / `/api/swebench-localize` treeless-clones real GitHub repositories at each task `base_commit`, indexes the checked-out source, and reports Recall@1, Recall@5, MRR, and latency by retrieval mode.
 
 ## Measured 4-Arm Ablation Benchmark (`forge-bench-v1`, 12 Multi-File Tasks)
 
@@ -58,6 +59,17 @@ Executed via `python -m forge_agent.cli ablate --concurrency 6 --out BENCHMARK.m
 - **Impact of the Critic Repair Loop (`83.3% -> 100.0%`)**: Disabling the Critic reduced token spend (`2774 vs 3376`), but failed the 2 multi-step edge-case tasks (`task_08_currency_ledger` remainder-penny distribution and `task_12_circuit_breaker` half-open reset), yielding identical Cost/Solved (`$0.00063`) with 16.7% lower reliability.
 - **Note on Offline vs Frontier Evaluation**: `replay-solver-v1` verifies pipeline mechanics, context flow, critic repair, and guardrails deterministically at zero API cost. Set `FORGE_PROVIDER=openai` (or `anthropic`) and pass `--swebench <lite.jsonl>` to benchmark frontier models on external repositories.
 
+## Real Cloned `SWE-bench_Lite` File Localization (`pallets/flask`, avg 97 `.py` files/repo)
+
+Measured via `python run.py swebench-localize --limit 6` cloning real GitHub history at `base_commit`:
+
+| Retrieval Mode | Avg Repo Files | Recall@1 | Recall@5 | MRR | Mean Latency (ms) |
+|---|---:|---:|---:|---:|---:|
+| `bm25` | 97 | **33.3%** | **100.0%** | **0.528** | 6.2 |
+| `hybrid_rrf` (+ Tree-sitter PageRank) | 97 | **33.3%** | **100.0%** | 0.500 | 11.8 |
+| `neural_rerank` (BGE + MS-MARCO MiniLM) | 97 | 0.0% | 66.7% | 0.278 | 3751.6 |
+| `grep` | 97 | 0.0% | 66.7% | 0.222 | 22.2 |
+
 ## Code Retrieval Micro-Benchmark (`forge-bench-v1`, 12 Multi-File Repos)
 
 Measured via `python -m forge_agent.cli retrieval-eval`:
@@ -73,12 +85,13 @@ Measured via `python -m forge_agent.cli retrieval-eval`:
 ```bash
 cd forge-agent
 
-# 1. Lint, strict typecheck (43 files), diagnostics, and full test suite (29 tests)
+# 1. Lint, strict typecheck (43 files), diagnostics, and full test suite (30 tests)
 ruff check src tests
 mypy src
 python run.py doctor
 python run.py repo-map src
 python run.py swebench-lite --limit 3
+python run.py swebench-localize --limit 6
 python run.py sec-eval
 pytest -v
 
