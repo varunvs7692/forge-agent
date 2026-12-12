@@ -6,6 +6,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -36,6 +37,15 @@ class ForgeSettings(BaseSettings):
     otlp_endpoint: str | None = None
     api_key: str | None = None
     rate_limit_rpm: int = 240
+    allowed_workspace_root: Path | None = None
+    cors_origins: list[str] = Field(
+        default_factory=lambda: [
+            "http://127.0.0.1:3000",
+            "http://localhost:3000",
+            "http://127.0.0.1:8000",
+            "http://localhost:8000",
+        ]
+    )
 
 
 @lru_cache(maxsize=1)

@@ -110,28 +110,38 @@ class SecurityAndMetricsMiddleware(BaseHTTPMiddleware):
         self._hits: dict[str, deque[float]] = defaultdict(deque)
         self._rl_lock = threading.Lock()
 
+    def _authorized(self, request: Request) -> bool:
+        if not self.api_key:
+            return True
+        auth_header = request.headers.get("authorization", "")
+        supplied = (
+            auth_header[7:].strip()
+            if auth_header.lower().startswith("bearer ")
+            else request.headers.get("x-api-key", "").strip()
+        )
+        return hmac.compare_digest(supplied, self.api_key)
+
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
-        path = request.url.path
-        if path == "/metrics":
+        raw_path = request.url.path
+        if raw_path == "/metrics":
+            if not self._authorized(request):
+                self.registry.auth_rejections += 1
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "Unauthorized: invalid or missing Bearer token"},
+                )
             return PlainTextResponse(
                 self.registry.render_prometheus(),
                 media_type="text/plain; version=0.0.4",
             )
 
-        if request.method != "OPTIONS" and path.startswith("/api/"):
-            if self.api_key:
-                auth_header = request.headers.get("authorization", "")
-                supplied = (
-                    auth_header[7:].strip()
-                    if auth_header.lower().startswith("bearer ")
-                    else request.headers.get("x-api-key", "").strip()
+        if request.method != "OPTIONS" and raw_path.startswith("/api/"):
+            if not self._authorized(request):
+                self.registry.auth_rejections += 1
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "Unauthorized: invalid or missing Bearer token"},
                 )
-                if not hmac.compare_digest(supplied, self.api_key):
-                    self.registry.auth_rejections += 1
-                    return JSONResponse(
-                        status_code=401,
-                        content={"detail": "Unauthorized: invalid or missing Bearer token"},
-                    )
 
             client_key = request.client.host if request.client else "local"
             now = time.monotonic()
@@ -154,6 +164,8 @@ class SecurityAndMetricsMiddleware(BaseHTTPMiddleware):
         t0 = time.perf_counter()
         response = await call_next(request)
         elapsed = time.perf_counter() - t0
-        self.registry.observe_request(request.method, path, response.status_code, elapsed)
+        matched_route = request.scope.get("route")
+        metric_path = str(getattr(matched_route, "path", "/unmatched"))
+        self.registry.observe_request(request.method, metric_path, response.status_code, elapsed)
         response.headers["X-RateLimit-Remaining"] = str(remaining)
         return response

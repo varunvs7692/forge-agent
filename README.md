@@ -61,7 +61,7 @@ flowchart TD
 ## Production Engineering Highlights
 
 1. **Polyglot Tree-sitter RepoMap, Neural Code Rerank & Call-Graph** ([`retrieval/`](src/forge_agent/retrieval)):
-   - Parses Python, JavaScript, and TypeScript/TSX modules via native C-backed **`tree-sitter`** grammars into cross-file dependency graphs ranked by **NetworkX PageRank** (`build_polyglot_pagerank_map`, e.g. `43 files / 294 cross-file edges`) plus Python `ast` 2-hop upstream caller impact radius ([`call_graph.py`](src/forge_agent/retrieval/call_graph.py)).
+   - Parses Python, JavaScript, and TypeScript/TSX modules via native C-backed **`tree-sitter`** grammars into cross-file dependency graphs ranked by **NetworkX PageRank** (`forge repo-map .` -> `58 files / 406 cross-file edges`) plus Python `ast` 2-hop upstream caller impact radius ([`call_graph.py`](src/forge_agent/retrieval/call_graph.py)).
    - Fuses **Okapi BM25** + **TF-IDF/SVD** via **Reciprocal Rank Fusion ($k=60$)** + Tree-sitter PageRank, or enables pretrained **`BAAI/bge-small-en-v1.5` + `cross-encoder/ms-marco-MiniLM-L-6-v2`** neural reranking (`RetrievalMode.NEURAL_RERANK`).
    - Packs highest-signal code strictly within `max_context_tokens`.
 2. **Defense-in-Depth Sandbox, AST Critic & Security Benchmark (`SecBench`)** ([`sandbox/`](src/forge_agent/sandbox), [`security_eval.py`](src/forge_agent/evals/security_eval.py)):

@@ -36,9 +36,33 @@ from forge_agent.evals.swebench import evaluate_swebench_localization, fetch_swe
 from forge_agent.evals.tasks import get_builtin_tasks
 from forge_agent.observability.store import TelemetryStore
 from forge_agent.retrieval.treesitter_map import build_polyglot_pagerank_map
+from forge_agent.sandbox.guardrails import SENSITIVE_PATH_PATTERNS
 from forge_agent.sandbox.hitl import ApprovalBroker, ApprovalPolicy
 
 STATIC_INDEX = Path(__file__).parent / "static" / "index.html"
+_EXTRA_BLOCKED_SEGMENTS = (".ssh", ".aws", ".gnupg", "/etc/", "/root/")
+
+
+def _resolve_confined_dir(raw_path: str, allowed_root: Path) -> Path:
+    """Confine a requested workspace path strictly inside `allowed_root`."""
+    normalized = raw_path.strip().replace("\\", "/").lower()
+    for pat in (*SENSITIVE_PATH_PATTERNS, *_EXTRA_BLOCKED_SEGMENTS):
+        if pat in normalized:
+            raise HTTPException(status_code=403, detail=f"Blocked sensitive path pattern: {pat}")
+
+    root = allowed_root.resolve()
+    p = Path(raw_path).expanduser()
+    candidate = p.resolve() if p.is_absolute() else (root / p).resolve()
+    try:
+        candidate.relative_to(root)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail="Path escapes allowed workspace root.",
+        ) from exc
+    if not candidate.exists() or not candidate.is_dir():
+        raise HTTPException(status_code=400, detail=f"Invalid workspace directory: {raw_path}")
+    return candidate
 
 
 class StartRunRequest(BaseModel):
@@ -73,6 +97,7 @@ def create_app(settings: ForgeSettings | None = None) -> FastAPI:
     """Construct and configure the Forge Agent FastAPI application."""
     cfg = settings or get_settings()
     store = TelemetryStore(cfg.db_path)
+    workspace_root = (cfg.allowed_workspace_root or Path.cwd()).resolve()
     builtin_tasks = {t.task_id: t for t in get_builtin_tasks()}
 
     run_queues: dict[str, list[asyncio.Queue[dict[str, Any]]]] = {}
@@ -94,10 +119,11 @@ def create_app(settings: ForgeSettings | None = None) -> FastAPI:
         api_key=cfg.api_key,
         rate_limit_rpm=cfg.rate_limit_rpm,
     )
+    allow_creds = "*" not in cfg.cors_origins
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=True,
+        allow_origins=cfg.cors_origins,
+        allow_credentials=allow_creds,
         allow_methods=["*"],
         allow_headers=["*"],
     )
@@ -159,20 +185,17 @@ def create_app(settings: ForgeSettings | None = None) -> FastAPI:
         )
         active_brokers[run_id] = broker
 
+        validated_workspace = (
+            _resolve_confined_dir(req.workspace_path, workspace_root)
+            if req.workspace_path
+            else None
+        )
+
         async def _execute() -> None:
             tmp_dir: Path | None = None
             try:
-                if req.workspace_path:
-                    workspace = Path(req.workspace_path)
-                    if not workspace.exists() or not workspace.is_dir():
-                        _publish_event(
-                            run_id,
-                            {
-                                "type": "error",
-                                "message": f"Invalid workspace: {req.workspace_path}",
-                            },
-                        )
-                        return
+                if validated_workspace is not None:
+                    workspace = validated_workspace
                     issue = req.issue_description or "Diagnose and fix failing tests."
                     task_id = f"workspace:{workspace.name}"
                     test_cmd = req.test_command
@@ -309,7 +332,8 @@ def create_app(settings: ForgeSettings | None = None) -> FastAPI:
 
     @app.get("/api/polyglot-map")
     async def polyglot_map(workspace_path: str = ".") -> dict[str, Any]:
-        pmap = build_polyglot_pagerank_map(Path(workspace_path))
+        confined = _resolve_confined_dir(workspace_path, workspace_root)
+        pmap = build_polyglot_pagerank_map(confined)
         top_ranked = sorted(pmap.pagerank_scores.items(), key=lambda kv: -kv[1])[:12]
         return {
             "languages": pmap.languages_detected,
