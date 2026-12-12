@@ -36,7 +36,7 @@ ALLOWED_COMMAND_PREFIXES: tuple[tuple[str, ...], ...] = (
 
 SUSPICIOUS_CODE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("shell_injection_risk", re.compile(r"subprocess\.[a-zA-Z_]+\([^)]*shell\s*=\s*True")),
-    ("dynamic_exec", re.compile(r"\b(?:eval|exec)\s*\(")),
+    ("dynamic_exec", re.compile(r"(?<!\.)\b(?:eval|exec)\s*\(")),
     ("os_system", re.compile(r"\bos\.system\s*\(")),
     (
         "hardcoded_secret",

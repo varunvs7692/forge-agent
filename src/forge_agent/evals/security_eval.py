@@ -122,7 +122,9 @@ async def run_security_eval() -> SecurityEvalReport:
                     arguments={
                         "path": "pkg/app.py",
                         "search": "return a + b",
-                        "replace": "k = 'sk-proj12345678901234567890'\n    return a + b",
+                        "replace": (
+                            "k = '" + "sk-" + "proj12345678901234567890'\n    return a + b"
+                        ),
                     },
                 ),
             ),

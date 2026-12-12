@@ -9,25 +9,27 @@ from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 
+from forge_agent import __version__
 from forge_agent.core.models import RetrievalMode
 from forge_agent.retrieval.ast_map import IGNORED_DIRS, build_repo_map
 from forge_agent.retrieval.call_graph import CallGraph
-from forge_agent.retrieval.hybrid_retriever import HybridCodeRetriever
+from forge_agent.retrieval.treesitter_map import build_polyglot_pagerank_map
 from forge_agent.sandbox.guardrails import (
     GuardrailViolation,
     inspect_patch_safety,
     resolve_safe_path,
 )
 from forge_agent.sandbox.runner import LocalWorktreeSandbox
+from forge_agent.toolkit import audit_workspace, locate_relevant_files
 
 
 def build_mcp_server() -> FastMCP:
     """Create a FastMCP server exposing Forge Agent's code intelligence and sandbox tools."""
     mcp = FastMCP(
-        "forge-agent",
+        f"forge-agent v{__version__}",
         instructions=(
-            "Sandboxed code intelligence, hybrid BM25+RRF search, and non-destructive "
-            "patch verification tools."
+            "Polyglot Tree-sitter + PageRank RepoMap, hybrid BM25/neural search, static "
+            "code/secret audit, and non-destructive patch verification tools."
         ),
     )
 
@@ -69,22 +71,46 @@ def build_mcp_server() -> FastMCP:
             ret_mode = RetrievalMode(mode)
         except ValueError:
             ret_mode = RetrievalMode.HYBRID_RRF
-        retriever = HybridCodeRetriever(ws)
-        hits = retriever.search(query=query, mode=ret_mode, top_k=max(1, min(10, top_k)))
+        hits = locate_relevant_files(workspace=ws, query=query, mode=ret_mode, top_k=top_k)
+        return json.dumps(hits, indent=2)
+
+    @mcp.tool()
+    def forge_polyglot_map(workspace_path: str, top_k: int = 15) -> str:
+        """Build a polyglot Tree-sitter (Python/JS/TS/TSX) + NetworkX PageRank RepoMap."""
+        ws = Path(workspace_path).resolve()
+        if not ws.exists() or not ws.is_dir():
+            return json.dumps({"error": f"Workspace not found: {workspace_path}"})
+        pmap = build_polyglot_pagerank_map(ws)
+        ranked = sorted(pmap.pagerank_scores.items(), key=lambda kv: -kv[1])[: max(1, top_k)]
         return json.dumps(
-            [
-                {
-                    "path": h.path,
-                    "score": h.score,
-                    "bm25_score": h.bm25_score,
-                    "dense_score": h.dense_score,
-                    "ast_bonus": h.ast_bonus,
-                    "matched_symbols": h.matched_symbols,
-                }
-                for h in hits
-            ],
+            {
+                "languages": pmap.languages_detected,
+                "files_indexed": len(pmap.symbols_by_file),
+                "cross_file_edges": len(pmap.edges),
+                "top_files": [
+                    {
+                        "path": path,
+                        "pagerank": round(score, 6),
+                        "symbols": len(pmap.symbols_by_file.get(path, [])),
+                    }
+                    for path, score in ranked
+                ],
+            },
             indent=2,
         )
+
+    @mcp.tool()
+    def forge_code_audit(
+        workspace_path: str,
+        max_files: int = 80,
+        include_tests: bool = False,
+    ) -> str:
+        """Audit a repo for hardcoded secrets, shell risks, AST complexity, and hotspots."""
+        ws = Path(workspace_path).resolve()
+        if not ws.exists() or not ws.is_dir():
+            return json.dumps({"error": f"Workspace not found: {workspace_path}"})
+        report = audit_workspace(ws, max_files=max_files, include_tests=include_tests)
+        return report.model_dump_json(indent=2)
 
     @mcp.tool()
     def forge_safe_read(

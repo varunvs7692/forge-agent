@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import shutil
 import subprocess
 import sys
@@ -15,6 +16,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from forge_agent import __version__
 from forge_agent.agents.orchestrator import run_benchmark_task, run_workspace_task
 from forge_agent.core.config import ForgeSettings, get_settings
 from forge_agent.core.models import AgentMode, ApprovalDecision, ApprovalRequest, RetrievalMode
@@ -30,9 +32,40 @@ from forge_agent.evals.tasks import get_builtin_tasks
 from forge_agent.observability.store import TelemetryStore
 from forge_agent.retrieval.treesitter_map import build_polyglot_pagerank_map
 from forge_agent.sandbox.hitl import ApprovalBroker, ApprovalPolicy
+from forge_agent.toolkit import (
+    audit_workspace,
+    generate_mcp_client_config,
+    locate_relevant_files,
+)
 
-app = typer.Typer(name="forge", help="Forge Agent CLI: coding pipeline, evals, ablations, and UI.")
+app = typer.Typer(
+    name="forge",
+    help="Forge Agent CLI: polyglot RepoMap, bug localization, security audit, MCP server & UI.",
+)
 console = Console()
+
+
+def _version_callback(value: bool) -> None:
+    if value:
+        typer.echo(f"forge-agent {__version__}")
+        raise typer.Exit()
+
+
+@app.callback()
+def main_callback(
+    version: Annotated[
+        bool,
+        typer.Option(
+            "--version",
+            "-V",
+            help="Show Forge Agent version and exit.",
+            callback=_version_callback,
+            is_eager=True,
+        ),
+    ] = False,
+) -> None:
+    """Forge Agent developer tool and agentic coding CLI."""
+    _ = version
 
 
 async def _cli_hitl_prompt(req: ApprovalRequest) -> ApprovalDecision:
@@ -340,6 +373,90 @@ def swebench_localize_cmd(
             f"R@1={r.recall_at_1 * 100:5.1f}% R@5={r.recall_at_5 * 100:5.1f}% "
             f"MRR={r.mrr:.3f} ({r.mean_latency_ms:.1f}ms)"
         )
+
+
+@app.command("locate")
+def locate_cmd(
+    query: Annotated[str, typer.Argument(help="Bug description, symbol, or feature query.")],
+    workspace: Annotated[Path, typer.Argument(help="Repository path to search.")] = Path("."),
+    mode: Annotated[
+        RetrievalMode, typer.Option(help="Retrieval engine (hybrid_rrf, bm25, neural_bge, grep).")
+    ] = RetrievalMode.HYBRID_RRF,
+    top_k: Annotated[int, typer.Option(help="Number of top files to return.")] = 5,
+    json_out: Annotated[bool, typer.Option("--json", help="Print machine-readable JSON.")] = False,
+) -> None:
+    """Rank repository files matching a bug description or query."""
+    hits = locate_relevant_files(workspace=workspace, query=query, mode=mode, top_k=top_k)
+    if json_out:
+        typer.echo(json.dumps(hits, indent=2))
+        return
+    table = Table(title=f"Bug & Code Localization ({mode.value})")
+    table.add_column("Rank", justify="right")
+    table.add_column("File Path")
+    table.add_column("Score", justify="right")
+    table.add_column("Matched Symbols")
+    for idx, hit in enumerate(hits, start=1):
+        syms = ", ".join(hit.get("matched_symbols", [])[:4]) or "-"
+        table.add_row(str(idx), str(hit["path"]), f"{hit['score']:.4f}", syms)
+    console.print(table)
+
+
+@app.command("audit")
+def audit_cmd(
+    workspace: Annotated[Path, typer.Argument(help="Repository path to audit.")] = Path("."),
+    max_files: Annotated[int, typer.Option(help="Maximum source files to scan.")] = 80,
+    include_tests: Annotated[
+        bool, typer.Option("--include-tests", help="Also scan test/fixture files.")
+    ] = False,
+    strict: Annotated[
+        bool, typer.Option("--strict", help="Exit with code 1 if high-risk findings are detected.")
+    ] = False,
+    json_out: Annotated[bool, typer.Option("--json", help="Print machine-readable JSON.")] = False,
+) -> None:
+    """Audit any repo for secrets, shell injection patterns, AST anti-patterns & hotspots."""
+    report = audit_workspace(workspace=workspace, max_files=max_files, include_tests=include_tests)
+    if json_out:
+        typer.echo(report.model_dump_json(indent=2))
+    else:
+        console.print(
+            f"[cyan]Workspace:[/cyan] {report.workspace} | "
+            f"[cyan]Scanned:[/cyan] {report.files_scanned} files | "
+            f"[cyan]Languages:[/cyan] {report.languages_detected} | "
+            f"[cyan]Edges:[/cyan] {report.cross_file_edges}"
+        )
+        console.print(
+            f"[bold]Findings:[/bold] high={report.high_risk_count}, "
+            f"warnings={report.warning_count}"
+        )
+        if report.findings:
+            table = Table(title="Forge Code & Security Audit")
+            table.add_column("Severity")
+            table.add_column("File")
+            table.add_column("Rule")
+            table.add_column("Detail")
+            for f in report.findings[:25]:
+                sev = "[red]HIGH[/red]" if f.severity == "high" else "[yellow]WARN[/yellow]"
+                table.add_row(sev, f.path, f.rule, f.detail)
+            console.print(table)
+    if strict and report.high_risk_count > 0:
+        raise typer.Exit(code=1)
+
+
+@app.command("mcp-config")
+def mcp_config_cmd(
+    client: Annotated[
+        str, typer.Option(help="IDE target: all, claude, cursor, vscode, antigravity.")
+    ] = "all",
+    runner: Annotated[
+        str, typer.Option(help="Executable runner: uvx, forge, or python.")
+    ] = "uvx",
+) -> None:
+    """Generate copy-paste MCP server JSON snippets for AI coding IDEs."""
+    try:
+        cfg = generate_mcp_client_config(client=client, runner=runner)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(cfg, indent=2))
 
 
 @app.command()

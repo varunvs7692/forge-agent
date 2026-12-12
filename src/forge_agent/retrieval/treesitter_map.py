@@ -12,7 +12,7 @@ import tree_sitter_python as tspython
 import tree_sitter_typescript as tsts
 from tree_sitter import Language, Node, Parser
 
-from forge_agent.retrieval.ast_map import IGNORED_DIRS
+from forge_agent.retrieval.ast_map import iter_repo_files
 
 _PY_LANG = Language(tspython.language())
 _JS_LANG = Language(tsjs.language())
@@ -95,9 +95,7 @@ def build_polyglot_pagerank_map(workspace: Path) -> PolyglotRepoMap:
     file_identifiers: dict[str, list[str]] = {}
     langs_seen: set[str] = set()
 
-    for path in sorted(workspace.rglob("*")):
-        if not path.is_file() or any(p in IGNORED_DIRS for p in path.parts):
-            continue
+    for path in iter_repo_files(workspace, set(_LANG_BY_SUFFIX.keys())):
         spec = _LANG_BY_SUFFIX.get(path.suffix.lower())
         if spec is None:
             continue

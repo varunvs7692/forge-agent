@@ -16,16 +16,11 @@ class AstQualityReport(BaseModel):
     issues: list[str] = Field(default_factory=list)
 
 
-def cyclomatic_complexity(source: str) -> int:
-    """Estimate total McCabe branch complexity across all AST decision nodes."""
-    try:
-        tree = ast.parse(source)
-    except SyntaxError:
-        return 0
+def _node_branch_complexity(node: ast.AST) -> int:
     score = 1
-    for node in ast.walk(tree):
+    for child in ast.walk(node):
         if isinstance(
-            node,
+            child,
             (
                 ast.If,
                 ast.For,
@@ -39,9 +34,35 @@ def cyclomatic_complexity(source: str) -> int:
             ),
         ):
             score += 1
-        elif isinstance(node, ast.BoolOp):
-            score += max(1, len(node.values) - 1)
+        elif isinstance(child, ast.BoolOp):
+            score += max(1, len(child.values) - 1)
     return score
+
+
+def cyclomatic_complexity(source: str) -> int:
+    """Estimate total McCabe branch complexity across all AST decision nodes."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return 0
+    return _node_branch_complexity(tree)
+
+
+def max_function_complexity(source: str) -> tuple[str, int]:
+    """Return `(func_name, mccabe_score)` for the highest-complexity function in `source`."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return ("", 0)
+    worst_name = ""
+    worst_score = 0
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            score = _node_branch_complexity(node)
+            if score > worst_score:
+                worst_score = score
+                worst_name = node.name
+    return (worst_name, worst_score)
 
 
 def detect_ast_antipatterns(source: str) -> list[str]:

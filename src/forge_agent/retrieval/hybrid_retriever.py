@@ -15,7 +15,7 @@ from sklearn.decomposition import TruncatedSVD
 from sklearn.feature_extraction.text import TfidfVectorizer
 
 from forge_agent.core.models import RetrievalMode
-from forge_agent.retrieval.ast_map import IGNORED_DIRS, RepoMap, build_repo_map
+from forge_agent.retrieval.ast_map import RepoMap, build_repo_map, iter_repo_files
 from forge_agent.retrieval.treesitter_map import PolyglotRepoMap, build_polyglot_pagerank_map
 
 _CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])")
@@ -105,13 +105,7 @@ class HybridCodeRetriever:
             ".json",
             ".sql",
         }
-        for path in sorted(self.workspace.rglob("*")):
-            if not path.is_file():
-                continue
-            if any(part in IGNORED_DIRS for part in path.parts):
-                continue
-            if path.suffix.lower() not in allowed_suffixes:
-                continue
+        for path in iter_repo_files(self.workspace, allowed_suffixes):
             rel = path.relative_to(self.workspace).as_posix()
             try:
                 content = path.read_text(encoding="utf-8")

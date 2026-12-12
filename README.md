@@ -1,8 +1,46 @@
-# Forge Agent — Benchmarked Multi-Agent Coding & Verification Pipeline
+# Forge Agent (`v0.3.0`) — Polyglot Code Intelligence CLI, IDE MCP Tool & Coding Pipeline
 
 ![Live Forge Agent OTel Waterfall, Syntax Diff & Tree-sitter Console](docs/console_agents.png)
 
-A production-grade autonomous coding pipeline built in async Python without heavyweight orchestration wrappers. Combines **Polyglot Tree-sitter PageRank + Hybrid RRF Retrieval**, **Real Cloned `SWE-bench_Lite` Evaluation**, **UCB1 MCTS Tree Search**, **Sandboxed Execution (git worktrees + hardened Docker runner)**, **Bearer Auth + Rate-Limit + Prometheus `/metrics` (`telemetry_middleware.py`)**, **PII Redaction + SecBench Guardrails**, **HITL Approval Gates**, **OpenTelemetry Distributed Tracing**, and an **Automated 4-Arm Ablation Harness**.
+An installable **Developer Tool, IDE MCP Server, and Multi-Agent Coding Evaluation Pipeline** built in async Python without heavyweight orchestration wrappers. Plug it into **Cursor, Claude Desktop, VS Code, or Antigravity** (or run from any terminal via `forge`) for **Polyglot Tree-sitter + NetworkX PageRank RepoMaps (`Python/JS/TS/TSX`)**, **Hybrid RRF + BGE/MS-MARCO Bug Localization**, **Static Security & McCabe Complexity Audits (`forge audit --strict`)**, **Sandboxed Git-Worktree Patch Verification**, **Bearer Auth + Rate-Limit + Prometheus `/metrics`**, **OpenTelemetry Tracing**, and **Real `SWE-bench_Lite` + `SecBench` Benchmarks**.
+
+## Use as a Standalone CLI & IDE MCP Tool
+
+Install directly from GitHub or run ephemerally with `uvx` against **any local Python/JS/TS repository**:
+
+```bash
+pip install git+https://github.com/varunvs7692/forge-agent
+# Or zero-install via uvx:
+uvx --from git+https://github.com/varunvs7692/forge-agent forge --version
+```
+
+```bash
+# 1. Rank files matching a bug description (Hybrid RRF + Tree-sitter PageRank)
+forge locate "Prometheus metrics endpoint fetch" /path/to/repo --top-k 5
+
+# 2. CI/Pre-commit strict audit: secrets, shell injection, AST anti-patterns & complexity hotspots
+forge audit /path/to/repo --strict
+
+# 3. Polyglot Tree-sitter symbol graph + PageRank centrality
+forge repo-map /path/to/repo
+
+# 4. Generate copy-paste MCP config JSON for Cursor, Claude Desktop, VS Code, or Antigravity
+forge mcp-config --client all --runner uvx
+```
+
+### Drop-in MCP Server (`forge mcp`)
+Exposes **7 sandboxed tools** over stdio (`forge_polyglot_map`, `forge_repo_map`, `forge_hybrid_search`, `forge_code_audit`, `forge_impact_analysis`, `forge_safe_read`, `forge_verify_patch`). Add to Cursor / Claude Desktop / Antigravity `mcpServers`:
+
+```json
+{
+  "mcpServers": {
+    "forge-agent": {
+      "command": "uvx",
+      "args": ["--from", "git+https://github.com/varunvs7692/forge-agent", "forge", "mcp"]
+    }
+  }
+}
+```
 
 ## System Architecture
 
@@ -87,29 +125,32 @@ Measured via `python -m forge_agent.cli retrieval-eval`:
 ```bash
 cd forge-agent
 
-# 1. Lint, strict typecheck (43 files), diagnostics, and full test suite (30 tests)
+# 1. Lint (`ruff`), strict typecheck (`mypy`), diagnostics, and full test suite (`pytest -v`)
 ruff check src tests
 mypy src
-python run.py doctor
-python run.py repo-map src
+forge doctor
+forge repo-map .
+forge locate "bug description" . --top-k 5
+forge audit . --strict
+forge mcp-config --client cursor --runner uvx
 python run.py swebench-lite --limit 3
 python run.py swebench-localize --limit 6
 python run.py sec-eval
 pytest -v
 
 # 2. Run MCTS UCB1 Tree Search or Best-of-N swarm
-python run.py run --task task_08_currency_ledger --mode mcts_tree_search
+forge run --task task_08_currency_ledger --mode mcts_tree_search
 
 # 3. Launch Model Context Protocol (MCP) stdio server
-python run.py mcp
+forge mcp
 
-# 3. Run full 4-arm ablation study
-python -m forge_agent.cli ablate --out BENCHMARK.md
+# 4. Run full 4-arm ablation study
+forge ablate --out BENCHMARK.md
 
-# 4. Evaluate against SWE-bench JSONL tasks with a live model
+# 5. Evaluate against SWE-bench JSONL tasks with a live model
 # set FORGE_PROVIDER=openai && set FORGE_OPENAI_API_KEY=sk-... && set FORGE_MODEL=gpt-4o-mini
-# python -m forge_agent.cli eval --swebench swebench_lite.jsonl --repos-root ./repos --limit 30
+# forge eval --swebench swebench_lite.jsonl --repos-root ./repos --limit 30
 
-# 5. Start FastAPI + SSE Live Trace & Diff Dashboard (http://127.0.0.1:8000)
-python -m forge_agent.cli serve --port 8000
+# 6. Start FastAPI + SSE Live Trace & Diff Dashboard (http://127.0.0.1:8000)
+forge serve --port 8000
 ```

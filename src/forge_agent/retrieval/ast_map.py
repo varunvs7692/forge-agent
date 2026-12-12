@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import os
 from collections import defaultdict
 from pathlib import Path
 
@@ -149,14 +150,30 @@ def _module_candidates(rel_path: str) -> set[str]:
     return candidates
 
 
+def iter_repo_files(workspace: Path, suffixes: set[str] | None = None) -> list[Path]:
+    """Walk `workspace` pruning ignored/dot/egg-info directories in-place before descending."""
+    collected: list[Path] = []
+    root_path = workspace.resolve()
+    for dirpath, dirnames, filenames in os.walk(root_path):
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if d not in IGNORED_DIRS and not d.startswith(".") and not d.endswith(".egg-info")
+        )
+        base = Path(dirpath)
+        for name in sorted(filenames):
+            if suffixes is not None and Path(name).suffix.lower() not in suffixes:
+                continue
+            collected.append(base / name)
+    return collected
+
+
 def build_repo_map(workspace: Path) -> RepoMap:
     """Scan Python files in a workspace and build symbols + reverse dependency graph."""
     files: dict[str, FileSymbols] = {}
     module_to_path: dict[str, str] = {}
 
-    for path in sorted(workspace.rglob("*.py")):
-        if any(part in IGNORED_DIRS for part in path.parts):
-            continue
+    for path in iter_repo_files(workspace, {".py"}):
         rel_path = path.relative_to(workspace).as_posix()
         try:
             content = path.read_text(encoding="utf-8")
