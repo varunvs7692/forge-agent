@@ -35,6 +35,15 @@ from forge_agent.evals.runner import render_ablation_markdown, run_ablation_stud
 from forge_agent.evals.swebench import evaluate_swebench_localization, fetch_swebench_lite
 from forge_agent.evals.tasks import get_builtin_tasks
 from forge_agent.observability.store import TelemetryStore
+from forge_agent.research import (
+    PersistentReflexionMemory,
+    evaluate_verifier_heldout,
+    generate_candidate_dataset,
+    load_research_summary,
+    run_memory_ablation,
+    run_test_time_scaling_study,
+    save_research_section,
+)
 from forge_agent.retrieval.treesitter_map import build_polyglot_pagerank_map
 from forge_agent.sandbox.guardrails import SENSITIVE_PATH_PATTERNS
 from forge_agent.sandbox.hitl import ApprovalBroker, ApprovalPolicy
@@ -364,5 +373,39 @@ def create_app(settings: ForgeSettings | None = None) -> FastAPI:
             modes=(RetrievalMode.BM25, RetrievalMode.HYBRID_RRF, RetrievalMode.NEURAL_RERANK),
         )
         return {"summaries": [asdict(r) for r in rows]}
+
+    @app.get("/api/research/summary")
+    async def get_research_summary_endpoint() -> dict[str, Any]:
+        summary = load_research_summary(cfg.db_path)
+        memory = PersistentReflexionMemory(cfg.db_path)
+        return {
+            "reflexion_lessons_count": memory.count(),
+            **summary,
+        }
+
+    @app.post("/api/research/run")
+    async def run_research_endpoint(limit: int = 12) -> dict[str, Any]:
+        tasks = list(builtin_tasks.values())[: min(limit, len(builtin_tasks))]
+        scaling = await run_test_time_scaling_study(
+            tasks=tasks,
+            settings=cfg,
+            include_neural=False,
+        )
+        samples = await generate_candidate_dataset(tasks=tasks, settings=cfg)
+        split = max(2, min(len(tasks) - 1, round(len(tasks) * 0.67)))
+        verifier = evaluate_verifier_heldout(
+            samples,
+            {t.task_id for t in tasks[:split]},
+            {t.task_id for t in tasks[split:]},
+        )
+        memory = PersistentReflexionMemory(cfg.db_path)
+        mem_report = await run_memory_ablation(tasks=tasks, memory=memory, settings=cfg)
+        save_research_section(cfg.db_path, "scaling", scaling.model_dump(mode="json"))
+        save_research_section(cfg.db_path, "verifier", verifier.model_dump(mode="json"))
+        save_research_section(cfg.db_path, "memory", mem_report.model_dump(mode="json"))
+        return {
+            "reflexion_lessons_count": memory.count(),
+            **load_research_summary(cfg.db_path),
+        }
 
     return app

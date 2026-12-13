@@ -70,9 +70,25 @@ async def run_workspace_task(
     run_id: str | None = None,
     event_sink: Callable[[dict[str, Any]], None] | None = None,
     persist: bool = True,
+    enable_reflexion_memory: bool = False,
+    memory_db_path: Path | None = None,
 ) -> tuple[RunMetrics, list[SpanRecord]]:
     """Run an agent pipeline on a workspace directory and verify final tests in sandbox."""
     cfg = settings or get_settings()
+    eff_issue_description = issue_description
+    active_memory = None
+    if enable_reflexion_memory:
+        from forge_agent.research.memory import PersistentReflexionMemory
+
+        active_memory = PersistentReflexionMemory(memory_db_path or cfg.db_path)
+        mem_hits = active_memory.retrieve_similar(
+            query=issue_description,
+            top_k=2,
+            exclude_task_id=task_id,
+        )
+        mem_prompt = active_memory.format_memory_prompt(mem_hits)
+        if mem_prompt:
+            eff_issue_description = f"{issue_description}\n\n{mem_prompt}"
     actual_run_id = run_id or f"run_{uuid.uuid4().hex[:10]}"
     default_ret, enable_critic = _mode_defaults(mode)
     eff_retrieval = retrieval_mode or default_ret
@@ -131,7 +147,7 @@ async def run_workspace_task(
             if mode == AgentMode.BEST_OF_N:
                 outcome, swarm_files, swarm_diff = await run_best_of_n_swarm(
                     workspace=workspace,
-                    issue_description=issue_description,
+                    issue_description=eff_issue_description,
                     test_command=test_command,
                     provider=active_provider,
                     sandbox=active_sandbox,
@@ -141,7 +157,7 @@ async def run_workspace_task(
             elif mode == AgentMode.MCTS_TREE_SEARCH:
                 outcome, swarm_files, swarm_diff, _mcts_nodes = await run_mcts_tree_search(
                     workspace=workspace,
-                    issue_description=issue_description,
+                    issue_description=eff_issue_description,
                     test_command=test_command,
                     provider=active_provider,
                     sandbox=active_sandbox,
@@ -150,7 +166,7 @@ async def run_workspace_task(
                 )
             elif mode == AgentMode.SINGLE_AGENT:
                 outcome = await run_single_agent(
-                    issue_description=issue_description,
+                    issue_description=eff_issue_description,
                     test_command=test_command,
                     provider=active_provider,
                     tools=tools,
@@ -160,7 +176,7 @@ async def run_workspace_task(
                 )
             else:
                 outcome = await run_multi_agent(
-                    issue_description=issue_description,
+                    issue_description=eff_issue_description,
                     test_command=test_command,
                     provider=active_provider,
                     tools=tools,
@@ -276,6 +292,21 @@ async def run_workspace_task(
     )
     if active_store is not None:
         active_store.save_run(metrics)
+    if active_memory is not None:
+        files_touched = ", ".join(metrics.files_modified) or "code"
+        lesson_body = (
+            f"Resolved in {metrics.steps} steps touching {files_touched}."
+            if metrics.resolved
+            else f"Failed ({fail_mode.value}): {metrics.test_output[-180:]}"
+        )
+        active_memory.record_lesson(
+            task_id=task_id,
+            category=mode.value,
+            issue_summary=issue_description[:300],
+            failure_mode=fail_mode.value,
+            lesson_text=lesson_body,
+            resolved_after=resolved,
+        )
     tracer.emit_event("run_complete", {"resolved": resolved, "failure_mode": fail_mode.value})
     return metrics, spans
 

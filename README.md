@@ -120,6 +120,23 @@ Measured via `python -m forge_agent.cli retrieval-eval`:
 | `bm25` | 12 | 91.7% | 100.0% | 0.958 |
 | `hybrid_rrf` | 12 | 91.7% | 100.0% | 0.958 |
 
+## Research Suite (`research-scaling`, `verifier-eval`, `memory-eval`, `export-flywheel`)
+
+Measured empirically on local CPU ([`src/forge_agent/research/`](src/forge_agent/research)):
+
+1. **Test-Time Compute Scaling (`forge research-scaling --neural`)**:
+   - `Single-Agent ReAct (k=1)`: `58.33%` (`7/12`), `3,054.3` mean tokens, `$0.000547`
+   - `Multi-Agent (k=1)`: `100.0%` (`12/12`), `3,376.0` mean tokens, `$0.000628`
+   - `Best-of-N Swarm (N=3)`: `100.0%` (`12/12`), `9,525.8` mean tokens (`2.82×` spend)
+   - `MCTS UCB1 (R=4)`: `100.0%` (`12/12`), **`3,375.5` mean tokens** (early termination)
+   - Stochastic **`HuggingFaceTB/SmolLM2-135M-Instruct`** (`temp=0.75`, 4 samples × 4 tasks): `6.25%` format valid, `0.0%` AST valid, `0.0% pass@1..pass@4` — motivating the cross-repo Data Flywheel.
+2. **Zero-Execution Learned Patch Verifier (`forge verifier-eval`, strict task-ID holdout `task_01..08` vs unseen `task_09..12`)**:
+   - Held-out **`0.9926` ROC-AUC** (`91.67%` accuracy, `0.8889` F1) over 24 unseen candidates using pure static AST/diff/security features.
+   - Zero-exec Best-of-N Top-1 selection: **`100.0%` (`4/4`)** vs `50.0%` (`2/4`) random baseline (`pytest` skipped at inference).
+3. **Paired Reflexion Memory Ablation (`forge memory-eval`, SQLite + TF-IDF excluding self-task)**:
+   - Unconditional lesson injection added **`+462.6` tokens/task** (`3,375.9 -> 3,838.5`) with **`0.0%` solve-rate gain** at `0.0436` mean cross-task similarity, showing retrieval gating is required before injecting prior lessons.
+4. **Closed-Loop Trajectory Export (`forge export-flywheel`)**: Exports `8/8` passing `train` trajectories (`task_01..08`, mean `3,210.6` tok) + `4` strictly disjoint `eval_heldout` tasks (`task_09..12`) for `lora-forge` distillation (`../RESEARCH_REPORT.md`).
+
 ## Quickstart
 
 ```bash
