@@ -1,5 +1,7 @@
 # Forge Agent (`v0.3.0`) — Polyglot Code Intelligence CLI, IDE MCP Tool & Coding Pipeline
 
+[![CI](https://github.com/varunvs7692/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/varunvs7692/forge-agent/actions/workflows/ci.yml)
+
 ![Live Forge Agent OTel Waterfall, Syntax Diff & Tree-sitter Console](docs/console_agents.png)
 
 An installable **Developer Tool, IDE MCP Server, and Multi-Agent Coding Evaluation Pipeline** built in async Python without heavyweight orchestration wrappers. Plug it into **Cursor, Claude Desktop, VS Code, or Antigravity** (or run from any terminal via `forge`) for **Polyglot Tree-sitter + NetworkX PageRank RepoMaps (`Python/JS/TS/TSX`)**, **Hybrid RRF + BGE/MS-MARCO Bug Localization**, **Static Security & McCabe Complexity Audits (`forge audit --strict`)**, **Sandboxed Git-Worktree Patch Verification**, **Bearer Auth + Rate-Limit + Prometheus `/metrics`**, **OpenTelemetry Tracing**, and **Real `SWE-bench_Lite` + `SecBench` Benchmarks**.
@@ -83,9 +85,9 @@ flowchart TD
    - `forge swebench-lite` / `/api/swebench-lite` pulls verified `princeton-nlp/SWE-bench_Lite` instances directly from HuggingFace (`astropy__astropy-12907`, `astropy__astropy-14182`, `astropy__astropy-14365`).
    - `forge swebench-localize` / `/api/swebench-localize` treeless-clones real GitHub repositories at each task `base_commit`, indexes the checked-out source, and reports Recall@1, Recall@5, MRR, and latency by retrieval mode.
 
-## Measured 4-Arm Ablation Benchmark (`forge-bench-v1`, 12 Multi-File Tasks)
+## Measured 4-Arm Ablation Benchmark (`forge-bench-v1`, 12 Multi-File Tasks — CI Mechanics Test)
 
-Executed via `python -m forge_agent.cli ablate --concurrency 6 --out BENCHMARK.md` using the offline deterministic reference harness (`replay-solver-v1`, mini-tier cost table) across 12 verified-failing Python bugfix repositories:
+Executed via `python -m forge_agent.cli ablate --concurrency 6 --out BENCHMARK.md` using the offline deterministic reference harness (**CI mechanics test:** `replay-solver-v1`, mini-tier cost table) across 12 verified-failing Python bugfix repositories:
 
 | Architecture Arm | Pass@1 | Resolved | Mean Cost | Cost / Solved | p50 (ms) | p95 (ms) | Mean Tokens | Mean Steps | Failures |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---|
