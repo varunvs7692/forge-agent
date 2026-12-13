@@ -16,6 +16,8 @@ MODEL_PRICING_PER_1M: dict[str, tuple[float, float, float]] = {
     "claude-3-5-haiku": (0.80, 0.08, 4.00),
     "gemini-2.5-pro": (1.25, 0.31, 10.00),
     "gemini-2.5-flash": (0.15, 0.0375, 0.60),
+    "gemini-3.5-flash": (0.15, 0.0375, 0.60),
+    "gemini-3.5-flash-lite": (0.10, 0.025, 0.40),
     "replay-solver-v1": (0.15, 0.075, 0.60),  # Modeled at mini-tier for realistic cost deltas
     "local-ollama": (0.0, 0.0, 0.0),
 }

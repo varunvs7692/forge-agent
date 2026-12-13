@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
+import time
 from collections import Counter
 from pathlib import Path
 
@@ -22,18 +23,20 @@ from forge_agent.core.models import (
     RunMetrics,
 )
 from forge_agent.evals.tasks import get_builtin_tasks
-from forge_agent.providers.base import LLMProvider
+from forge_agent.providers.base import LLMProvider, ProviderTransientError
 from forge_agent.providers.factory import build_provider
 from forge_agent.sandbox.runner import build_sandbox
 
 
-class _TemperatureWrapperProvider(LLMProvider):
-    """Wrap an LLMProvider to apply explicit evaluation sampling temperature across seeds."""
+class _EvalProviderWrapper(LLMProvider):
+    """Wrap an LLMProvider with rate-limit throttling, temperature control, and min_tokens."""
 
-    def __init__(self, inner: LLMProvider, sample_temp: float) -> None:
+    def __init__(self, inner: LLMProvider, sample_temp: float, throttle_sec: float = 0.0) -> None:
         self._inner = inner
         self.model = inner.model
         self._sample_temp = sample_temp
+        self._throttle_sec = throttle_sec
+        self._last_call = 0.0
 
     async def complete(
         self,
@@ -44,14 +47,26 @@ class _TemperatureWrapperProvider(LLMProvider):
         stage: str = "agent",
     ) -> LLMResponse:
         eff_temp = self._sample_temp if temperature == 0.0 else temperature
-        eff_max = min(max_tokens, 220) if "SmolLM2" in self.model else max_tokens
-        return await self._inner.complete(
-            messages=messages,
-            tools=tools,
-            temperature=eff_temp,
-            max_tokens=eff_max,
-            stage=stage,
-        )
+        eff_max = min(max_tokens, 220) if "SmolLM2" in self.model else max(max_tokens, 2048)
+        for attempt in range(4):
+            if self._throttle_sec > 0.0 and self._last_call > 0.0:
+                elapsed = time.monotonic() - self._last_call
+                if elapsed < self._throttle_sec:
+                    await asyncio.sleep(self._throttle_sec - elapsed)
+            self._last_call = time.monotonic()
+            try:
+                return await self._inner.complete(
+                    messages=messages,
+                    tools=tools,
+                    temperature=eff_temp,
+                    max_tokens=eff_max,
+                    stage=stage,
+                )
+            except ProviderTransientError:
+                if attempt >= 3:
+                    raise
+                await asyncio.sleep(15.0 * (attempt + 1))
+        raise RuntimeError("Unreachable retry fallthrough")
 
 
 def _resolve_provider_name(requested: str) -> tuple[str, str]:
@@ -70,16 +85,20 @@ def _resolve_provider_name(requested: str) -> tuple[str, str]:
 async def _run_eval(
     provider_name: str,
     model_name: str,
+    base_url: str,
+    agent_mode: AgentMode,
     seeds: list[int],
     task_limit: int,
     max_steps: int,
     sample_temp: float,
+    throttle_sec: float,
 ) -> tuple[list[dict[str, object]], list[RunMetrics], str]:
     tasks = get_builtin_tasks()[:task_limit]
     cfg = ForgeSettings(
         provider=provider_name,  # type: ignore[arg-type]
         model=model_name,
         max_steps=max_steps,
+        openai_base_url=base_url,
         openai_api_key=os.getenv("FORGE_OPENAI_API_KEY") or os.getenv("OPENAI_API_KEY"),
         anthropic_api_key=os.getenv("FORGE_ANTHROPIC_API_KEY") or os.getenv("ANTHROPIC_API_KEY"),
     )
@@ -91,16 +110,14 @@ async def _run_eval(
 
     for seed in seeds:
         torch.manual_seed(seed)
-        wrapped = (
-            _TemperatureWrapperProvider(base_provider, sample_temp=sample_temp)
-            if sample_temp > 0.0
-            else base_provider
+        wrapped = _EvalProviderWrapper(
+            base_provider, sample_temp=sample_temp, throttle_sec=throttle_sec
         )
         seed_runs: list[RunMetrics] = []
         for task in tasks:
             metrics, _spans = await run_benchmark_task(
                 task=task,
-                mode=AgentMode.SINGLE_AGENT,
+                mode=agent_mode,
                 retrieval_mode=RetrievalMode.HYBRID_RRF,
                 provider=wrapped,
                 sandbox=sandbox,
@@ -137,10 +154,20 @@ def main() -> None:
         choices=["auto", "openai", "anthropic", "ollama", "local_hf"],
     )
     parser.add_argument("--model", default="")
+    parser.add_argument(
+        "--base-url",
+        default=os.getenv("FORGE_OPENAI_BASE_URL", "https://api.openai.com/v1"),
+    )
+    parser.add_argument(
+        "--mode",
+        default="single_agent",
+        choices=["single_agent", "multi_agent"],
+    )
     parser.add_argument("--seeds", type=int, default=3)
     parser.add_argument("--limit", type=int, default=12)
-    parser.add_argument("--max-steps", type=int, default=3)
-    parser.add_argument("--temperature", type=float, default=0.35)
+    parser.add_argument("--max-steps", type=int, default=6)
+    parser.add_argument("--temperature", type=float, default=0.2)
+    parser.add_argument("--throttle-sec", type=float, default=0.0)
     args = parser.parse_args()
 
     prov, prov_reason = _resolve_provider_name(args.provider)
@@ -149,15 +176,19 @@ def main() -> None:
         if prov == "anthropic"
         else ("gpt-4o-mini" if prov == "openai" else "HuggingFaceTB/SmolLM2-135M-Instruct")
     )
+    agent_mode = AgentMode(args.mode)
     seeds = [42 + i for i in range(args.seeds)]
     seed_rows, all_runs, actual_model = asyncio.run(
         _run_eval(
             provider_name=prov,
             model_name=model_name,
+            base_url=args.base_url,
+            agent_mode=agent_mode,
             seeds=seeds,
             task_limit=args.limit,
             max_steps=args.max_steps,
             sample_temp=args.temperature,
+            throttle_sec=args.throttle_sec,
         )
     )
 
@@ -182,12 +213,15 @@ def main() -> None:
         FailureMode.PROVIDER_ERROR.value,
     )
     lines = [
-        "# Real LLM Evaluation (`forge-bench-v1`, 12 Tasks x 3 Seeds)",
+        f"# Real LLM Evaluation (`forge-bench-v1`, {args.limit} Tasks x {args.seeds} Seeds)",
         "",
-        f"- **Provider Executed:** `{prov}` (`{actual_model}`) — *{prov_reason}*",
         (
-            f"- **Runs Executed:** `{len(all_runs)}` (`{args.limit}` tasks x `{args.seeds}` seeds"
-            f", `max_steps={args.max_steps}`, `temp={args.temperature}`)"
+            f"- **Provider / Endpoint:** `{prov}` (`{actual_model}` @ "
+            f"`{args.base_url}`) — *{prov_reason}*"
+        ),
+        (
+            f"- **Agent Mode:** `{agent_mode.value}` (`{len(all_runs)}` runs, "
+            f"`max_steps={args.max_steps}`, `temp={args.temperature}`)"
         ),
         (
             "- **Offline Deterministic Reference (`replay-solver-v1`):** Labeled strictly as "
@@ -226,19 +260,44 @@ def main() -> None:
         if mode_key not in tracked_modes:
             lines.append(f"| `{mode_key}` | {cnt} | {cnt / max(1, len(all_runs)):.1%} |")
 
-    has_openai = bool(os.getenv("OPENAI_API_KEY") or os.getenv("FORGE_OPENAI_API_KEY"))
-    has_anthropic = bool(
-        os.getenv("ANTHROPIC_API_KEY") or os.getenv("FORGE_ANTHROPIC_API_KEY")
+    lines.extend(
+        [
+            "",
+            "## Per-Task Consistency Across Seeds",
+            "",
+            "| Task ID | Solved | Mean Tokens | p50 Latency (ms) | Primary Failure Mode |",
+            "|---|---:|---:|---:|---|",
+        ]
     )
+    by_task: dict[str, list[RunMetrics]] = {}
+    for run in all_runs:
+        by_task.setdefault(run.task_id, []).append(run)
+    for tid, runs in by_task.items():
+        solved_t = sum(1 for r in runs if r.resolved)
+        mean_tok_t = round(sum(r.usage.total_tokens for r in runs) / len(runs), 1)
+        p50_t = round(float(np.percentile([r.latency_ms for r in runs], 50)), 2)
+        fails_t = [r.failure_mode.value for r in runs if not r.resolved]
+        top_fail = Counter(fails_t).most_common(1)[0][0] if fails_t else "none"
+        lines.append(
+            f"| `{tid}` | {solved_t}/{len(runs)} | {mean_tok_t} | {p50_t} | `{top_fail}` |"
+        )
+
+    is_gemini = "generativelanguage.googleapis.com" in args.base_url
     lines.extend(
         [
             "",
             "## Honest Evaluation Notes",
             "",
-            f"- `OPENAI_API_KEY` set: `{has_openai}` | `ANTHROPIC_API_KEY` set: `{has_anthropic}`.",
             (
-                "- To benchmark frontier models (`GPT-4o-mini` / `Claude Haiku`), set "
-                "`FORGE_PROVIDER=anthropic` (or `openai`) with an API key and re-run."
+                f"- Executed against live endpoint `{args.base_url}` (`{actual_model}`)."
+                if is_gemini
+                else f"- Executed via `{prov}` (`{actual_model}`)."
+            ),
+            (
+                "- Cost column reflects modeled token-tier estimates from `pricing.py` "
+                "(actual Google AI Studio free-tier bill = `$0.00`)."
+                if is_gemini
+                else "- Estimated USD cost uses per-1M pricing tiers in `pricing.py`."
             ),
         ]
     )

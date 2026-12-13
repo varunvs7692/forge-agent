@@ -96,6 +96,19 @@ Executed via `python -m forge_agent.cli ablate --concurrency 6 --out BENCHMARK.m
 | Multi-Agent (Hybrid, No Critic) | 83.3% | 10/12 | $0.00053 | $0.00063 | 10072.5 | 11293.1 | 2774 | 4.0 | test_failure:2 |
 | Multi-Agent Full (Hybrid + Critic) | 100.0% | 12/12 | $0.00063 | $0.00063 | 12151.2 | 15091.8 | 3376 | 4.5 | none |
 
+## Live Real LLM Evaluation (`gemini-3.5-flash-lite`, 12 Tasks × 3 Seeds = 36 Runs)
+
+Executed via [`scripts/eval_real_llm.py`](scripts/eval_real_llm.py) against Google AI Studio (`generativelanguage.googleapis.com/v1beta/openai/`) with full multi-turn OpenAI-compatible tool calling (`Single-Agent ReAct + Hybrid RRF`, `max_steps=6`, `temp=0.2`):
+
+| Seed | Resolved | Pass@1 | Mean Tokens | Modeled Cost / Task | p50 Latency (ms) | Failure Breakdown |
+|---:|---:|---:|---:|---:|---:|---|
+| 42 | 9/12 | 75.0% | 7,087.1 | $0.000845 | 25,587.25 | `test_failure: 3` |
+| 43 | 10/12 | 83.3% | 7,199.7 | $0.000858 | 26,297.01 | `test_failure: 2` |
+| 44 | 9/12 | 75.0% | 7,114.0 | $0.000849 | 25,427.53 | `test_failure: 3` |
+| **Mean (3 seeds)** | **28/36** | **77.8%** | **7,133.6** | **$0.000851** (`$0` bill) | **25,537.14** | `test_failure: 8 (22.2%)`, `provider_error: 0` |
+
+*See full per-task table across all 12 tasks (`8/12` solved `3/3`, `2/12` solved `2/3`, `task_08_currency_ledger` & `task_11_chunk_splitter` `0/3`) in [`results/real_llm.md`](results/real_llm.md).*
+
 ### Honest Analysis of Results
 - **Why Single-Agent lagged (`58.3%`, `$0.00094 / solved`)**: Even though raw per-run spend was lowest (`$0.00055`), grep-only file discovery lacked AST symbol context and baseline tracebacks, missing 5/12 tasks and making effective cost **per solved task 49% higher** than the multi-agent pipeline.
 - **Impact of the Critic Repair Loop (`83.3% -> 100.0%`)**: Disabling the Critic reduced token spend (`2774 vs 3376`), but failed the 2 multi-step edge-case tasks (`task_08_currency_ledger` remainder-penny distribution and `task_12_circuit_breaker` half-open reset), yielding identical Cost/Solved (`$0.00063`) with 16.7% lower reliability.
@@ -178,6 +191,6 @@ forge serve --port 8000
 
 | What Is Proven (Verified Locally) | What Is NOT Proven Here |
 |---|---|
-| End-to-end sandboxed agent loop, MCTS UCB1 reflexion, Best-of-N swarm, HITL gating, OTel spans, and `SecBench` (**10/10** attacks blocked). | A full 300-task `SWE-bench_Lite` patch-generation pass rate with a frontier API model (`Claude Haiku` / `GPT-4o-mini`); the 12-task ablation ran against offline `replay-solver-v1` (plus `SmolLM2-135M` local HF provider tests). |
+| End-to-end sandboxed agent loop (`28/36 = 77.8%` live `gemini-3.5-flash-lite` pass@1 across 3 seeds), MCTS UCB1 reflexion, Best-of-N swarm, HITL gating, OTel spans, and `SecBench` (**10/10** attacks blocked). | A full 300-task `SWE-bench_Lite` patch-generation pass rate (live eval ran on the `12` self-contained `forge-bench-v1` tasks via `gemini-3.5-flash-lite` & `SmolLM2-135M`; offline 4-arm ablation uses `replay-solver-v1` CI mechanics test). |
 | Real polyglot `tree-sitter` + PageRank RepoMap and real cloned `pallets/flask` localization (`100% R@5`, `0.528 MRR`) without mocks. | Live hardened Docker (`--network=none`) container execution or live Jaeger OTLP ingestion (`Docker Desktop` daemon was offline on this host). |
 | Standalone `forge` CLI (`locate`, `audit --strict`, `mcp-config`), 7-tool MCP server, Bearer auth, rate limiting, and `/metrics`. | Hosted GitHub Actions workflow execution (CI spec sits in [`ci/github-actions.yml`](ci/github-actions.yml) with `@pytest.mark.slow` filtering until `workflow` token scope is granted). |

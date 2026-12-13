@@ -7,7 +7,7 @@ import json
 import httpx
 import pytest
 
-from forge_agent.core.models import LLMMessage
+from forge_agent.core.models import LLMMessage, ToolCall
 from forge_agent.providers.anthropic_provider import AnthropicProvider
 from forge_agent.providers.base import (
     CircuitBreaker,
@@ -137,3 +137,25 @@ async def test_anthropic_provider_parses_tool_use(
     assert resp.tool_calls[0].name == "read_file_range"
     assert resp.usage.prompt_tokens == 80
     assert resp.usage.cached_tokens == 10
+
+
+def test_openai_compat_preserves_extra_content_thought_signature() -> None:
+    provider = OpenAICompatProvider(api_key="test-key", model="gemini-3.5-flash-lite")
+    msgs = [
+        LLMMessage(
+            role="assistant",
+            content="",
+            tool_calls=[
+                ToolCall(
+                    id="call_g1",
+                    name="search_code",
+                    arguments={"query": "lru"},
+                    extra_content={"google": {"thought_signature": "sig_abc123"}},
+                )
+            ],
+        )
+    ]
+    serialized = provider._serialize_messages(msgs)
+    assert serialized[0]["tool_calls"][0]["extra_content"] == {
+        "google": {"thought_signature": "sig_abc123"}
+    }

@@ -39,8 +39,9 @@ class OpenAICompatProvider:
         for msg in messages:
             entry: dict[str, Any] = {"role": msg.role, "content": msg.content}
             if msg.tool_calls:
-                entry["tool_calls"] = [
-                    {
+                serialized_tcs: list[dict[str, Any]] = []
+                for tc in msg.tool_calls:
+                    item: dict[str, Any] = {
                         "id": tc.id,
                         "type": "function",
                         "function": {
@@ -48,8 +49,10 @@ class OpenAICompatProvider:
                             "arguments": json.dumps(tc.arguments),
                         },
                     }
-                    for tc in msg.tool_calls
-                ]
+                    if tc.extra_content is not None:
+                        item["extra_content"] = tc.extra_content
+                    serialized_tcs.append(item)
+                entry["tool_calls"] = serialized_tcs
             if msg.tool_call_id:
                 entry["tool_call_id"] = msg.tool_call_id
             if msg.name:
@@ -113,11 +116,13 @@ class OpenAICompatProvider:
                     args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
                 except json.JSONDecodeError:
                     args = {"_raw": raw_args}
+                raw_extra = tc.get("extra_content")
                 parsed_calls.append(
                     ToolCall(
                         id=tc.get("id", f"call_{len(parsed_calls)}"),
                         name=fn.get("name", ""),
                         arguments=args if isinstance(args, dict) else {"value": args},
+                        extra_content=raw_extra if isinstance(raw_extra, dict) else None,
                     )
                 )
 
