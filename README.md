@@ -109,6 +109,12 @@ Executed via [`scripts/eval_real_llm.py`](scripts/eval_real_llm.py) against Goog
 
 *See full per-task table across all 12 tasks (`8/12` solved `3/3`, `2/12` solved `2/3`, `task_08_currency_ledger` & `task_11_chunk_splitter` `0/3`) in [`results/real_llm.md`](results/real_llm.md).*
 
+### Live Controlled Architecture Ablation (`gemini-3.5-flash-lite`, `seed=42`, 12 Tasks)
+Executed via [`scripts/eval_real_llm.py`](scripts/eval_real_llm.py) (`--mode multi_agent --max-steps 8`) against the exact same live endpoint:
+- **Single-Agent ReAct (`seed=42`):** `9/12` (**`75.0% pass@1`**), `7,087.1` tokens, `$0.000845` modeled, `25,587 ms` p50.
+- **Multi-Agent + Hybrid RRF + Critic Repair (`seed=42`):** **`12/12` (`100.0% pass@1`, `+25.0 pp`)**, `11,984.6` tokens (`+69.1%`), `$0.001472` modeled, `33,751 ms` p50, **`0` failures** ([`results/live_multi_agent_ablation.md`](results/live_multi_agent_ablation.md)).
+- **Verifier Calibration (`subtle_logic_mutant` holdout, `56` train / `28` test):** `logreg` reaches `0.9942` ROC-AUC / `0.0737` ECE vs **`gbdt` (`HistGradientBoostingClassifier`) `0.9912` ROC-AUC / `100%` Recall / `0.9474` F1 / `0.0391` ECE (`1.88×` tighter calibration)**, both selecting `100%` Top-1 over `50%` random.
+
 ### Honest Analysis of Results
 - **Why Single-Agent lagged (`58.3%`, `$0.00094 / solved`)**: Even though raw per-run spend was lowest (`$0.00055`), grep-only file discovery lacked AST symbol context and baseline tracebacks, missing 5/12 tasks and making effective cost **per solved task 49% higher** than the multi-agent pipeline.
 - **Impact of the Critic Repair Loop (`83.3% -> 100.0%`)**: Disabling the Critic reduced token spend (`2774 vs 3376`), but failed the 2 multi-step edge-case tasks (`task_08_currency_ledger` remainder-penny distribution and `task_12_circuit_breaker` half-open reset), yielding identical Cost/Solved (`$0.00063`) with 16.7% lower reliability.
