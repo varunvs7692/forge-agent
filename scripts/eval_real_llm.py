@@ -168,6 +168,7 @@ def main() -> None:
     parser.add_argument("--max-steps", type=int, default=6)
     parser.add_argument("--temperature", type=float, default=0.2)
     parser.add_argument("--throttle-sec", type=float, default=0.0)
+    parser.add_argument("--out", default="results/real_llm.md")
     args = parser.parse_args()
 
     prov, prov_reason = _resolve_provider_name(args.provider)
@@ -200,7 +201,8 @@ def main() -> None:
     failures = Counter(r.failure_mode.value for r in all_runs if not r.resolved)
 
     repo_root = Path(__file__).resolve().parents[1]
-    out_path = repo_root / "results" / "real_llm.md"
+    out_raw = Path(args.out)
+    out_path = out_raw if out_raw.is_absolute() else (repo_root / out_raw)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     tracked_modes = (

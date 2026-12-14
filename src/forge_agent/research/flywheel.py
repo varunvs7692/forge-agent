@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import json
 import shutil
 import tempfile
@@ -38,6 +39,8 @@ class FlywheelTrajectory(BaseModel):
     total_tokens: int
     prompt_text: str
     completion_text: str
+    diff_hunk_prompt: str = ""
+    diff_hunk_completion: str = ""
     files: dict[str, str] = Field(default_factory=dict)
 
 
@@ -65,6 +68,48 @@ def format_flywheel_prompt(title: str, issue_description: str, buggy_file: str, 
         f"Details: {issue_description}\n"
         f"File `{buggy_file}`:\n```python\n{code}```\n"
         "JSON:"
+    )
+
+
+def extract_minimal_search_replace(buggy_code: str, fixed_code: str) -> tuple[str, str]:
+    """Extract a minimal unique `(search, replace)` block bridging `buggy_code` -> `fixed_code`."""
+    if buggy_code == fixed_code:
+        return buggy_code, fixed_code
+    old_lines = buggy_code.splitlines(keepends=True)
+    new_lines = fixed_code.splitlines(keepends=True)
+    sm = difflib.SequenceMatcher(None, old_lines, new_lines)
+    opcodes = [op for op in sm.get_opcodes() if op[0] != "equal"]
+    if not opcodes:
+        return buggy_code, fixed_code
+    i1 = max(0, opcodes[0][1] - 1)
+    i2 = min(len(old_lines), opcodes[-1][2] + 1)
+    j1 = max(0, opcodes[0][3] - 1)
+    j2 = min(len(new_lines), opcodes[-1][4] + 1)
+    search_str = "".join(old_lines[i1:i2])
+    replace_str = "".join(new_lines[j1:j2])
+    if search_str and buggy_code.count(search_str) == 1:
+        return search_str, replace_str
+    return buggy_code, fixed_code
+
+
+def format_diff_hunk_prompt(title: str, issue_description: str, buggy_file: str, code: str) -> str:
+    """Create compact JSON search/replace instruction prompt (avoids full-file truncation)."""
+    return (
+        f"Fix `{buggy_file}`. Output strictly JSON "
+        '{"file": ..., "search": ..., "replace": ...}.\n'
+        f"Task: {title}\n"
+        f"Details: {issue_description}\n"
+        f"Code `{buggy_file}`:\n```python\n{code}```\n"
+        "JSON:"
+    )
+
+
+def format_diff_hunk_completion(buggy_file: str, buggy_code: str, fixed_code: str) -> str:
+    """Create minimal search/replace JSON completion verified to reconstruct `fixed_code`."""
+    search_s, replace_s = extract_minimal_search_replace(buggy_code, fixed_code)
+    return json.dumps(
+        {"file": buggy_file, "search": search_s, "replace": replace_s},
+        ensure_ascii=False,
     )
 
 
@@ -157,6 +202,12 @@ async def export_flywheel_trajectories(
                 total_tokens=metrics.usage.total_tokens,
                 prompt_text=prompt_text,
                 completion_text=format_flywheel_completion(target_rel, fixed_code),
+                diff_hunk_prompt=format_diff_hunk_prompt(
+                    task.title, task.description, target_rel, buggy_code
+                ),
+                diff_hunk_completion=format_diff_hunk_completion(
+                    target_rel, buggy_code, fixed_code
+                ),
                 files=dict(task.files),
             )
         )

@@ -10,11 +10,20 @@ import shutil
 import tempfile
 import uuid
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 from pydantic import BaseModel, Field
+from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score, roc_auc_score
+from sklearn.metrics import (
+    accuracy_score,
+    brier_score_loss,
+    f1_score,
+    precision_score,
+    recall_score,
+    roc_auc_score,
+)
 from sklearn.preprocessing import StandardScaler
 
 from forge_agent.agents.orchestrator import materialize_task_workspace
@@ -82,6 +91,9 @@ class VerifierEvalReport(BaseModel):
     top1_selection_pass_rate: float
     random_baseline_pass_rate: float
     oracle_pass_rate: float
+    brier_score: float = 0.0
+    ece_5bin: float = 0.0
+    model_kind: str = "logreg"
     feature_weights: dict[str, float] = Field(default_factory=dict)
 
 
@@ -163,15 +175,24 @@ def extract_patch_features(
 
 
 class LearnedPatchVerifier:
-    """Zero-execution logistic classifier predicting P(tests pass | static diff features)."""
+    """Zero-execution verifier predicting P(tests pass | static diff features)."""
 
-    def __init__(self, random_state: int = 42) -> None:
+    def __init__(
+        self,
+        random_state: int = 42,
+        model_kind: Literal["logreg", "gbdt"] = "logreg",
+    ) -> None:
+        self.model_kind = model_kind
         self.scaler = StandardScaler()
-        self.clf = LogisticRegression(max_iter=1000, random_state=random_state)
+        self.clf: LogisticRegression | HistGradientBoostingClassifier = (
+            HistGradientBoostingClassifier(max_depth=3, max_iter=60, random_state=random_state)
+            if model_kind == "gbdt"
+            else LogisticRegression(max_iter=1000, random_state=random_state)
+        )
         self._fitted = False
 
     def fit(self, samples: list[CandidateSample]) -> None:
-        """Fit scaler + logistic regression strictly on training split candidates."""
+        """Fit scaler + verifier strictly on training split candidates."""
         x = np.asarray([s.features for s in samples], dtype=np.float64)
         y = np.asarray([1 if s.resolved else 0 for s in samples], dtype=np.int64)
         if len(np.unique(y)) < 2:
@@ -190,14 +211,36 @@ class LearnedPatchVerifier:
         return [round(float(p), 6) for p in probs]
 
     def feature_weights(self) -> dict[str, float]:
-        """Return standardized feature coefficients keyed by feature name."""
+        """Return standardized coefficients (LogReg) or zero-filled names (tree models)."""
         if not self._fitted:
             return {}
-        coefs = self.clf.coef_[0]
-        return {
-            name: round(float(weight), 4)
-            for name, weight in zip(FEATURE_NAMES, coefs, strict=True)
-        }
+        if isinstance(self.clf, LogisticRegression):
+            coefs = self.clf.coef_[0]
+            return {
+                name: round(float(weight), 4)
+                for name, weight in zip(FEATURE_NAMES, coefs, strict=True)
+            }
+        return {name: 0.0 for name in FEATURE_NAMES}
+
+
+def _compute_ece(y_true: list[int], probs: list[float], n_bins: int = 5) -> float:
+    if not y_true:
+        return 0.0
+    ece = 0.0
+    n = len(y_true)
+    for b in range(n_bins):
+        lo, hi = b / n_bins, (b + 1) / n_bins
+        idx = [
+            i
+            for i, p in enumerate(probs)
+            if (lo <= p < hi) or (b == n_bins - 1 and p == 1.0)
+        ]
+        if not idx:
+            continue
+        acc_b = sum(y_true[i] for i in idx) / len(idx)
+        conf_b = sum(probs[i] for i in idx) / len(idx)
+        ece += (len(idx) / n) * abs(acc_b - conf_b)
+    return round(float(ece), 4)
 
 
 async def _verify_candidate_in_sandbox(
@@ -310,6 +353,21 @@ async def generate_candidate_dataset(
         noop_files[code_rel] = "# NOTE: investigated issue\n" + base_files[code_rel]
         variants.append(("noop_comment_edit", noop_files, None))
 
+        # 7. Subtle AST-valid logic inversion mutant (hard negative for calibration testing)
+        subtle_src = base_files[code_rel]
+        if ">=" in subtle_src:
+            subtle_src = subtle_src.replace(">=", "<", 1)
+        elif "<=" in subtle_src:
+            subtle_src = subtle_src.replace("<=", ">", 1)
+        elif "return True" in subtle_src:
+            subtle_src = subtle_src.replace("return True", "return False", 1)
+        else:
+            subtle_src = subtle_src + "\n# boundary adjusted\n"
+        if subtle_src != base_files[code_rel]:
+            subtle_files = dict(base_files)
+            subtle_files[code_rel] = subtle_src
+            variants.append(("subtle_logic_mutant", subtle_files, None))
+
         for kind, cand_files, pre_label in variants:
             if pre_label is None:
                 label = await _verify_candidate_in_sandbox(
@@ -338,6 +396,7 @@ def evaluate_verifier_heldout(
     train_task_ids: set[str],
     test_task_ids: set[str],
     seed: int = 42,
+    model_kind: Literal["logreg", "gbdt"] = "logreg",
 ) -> VerifierEvalReport:
     """Train LearnedPatchVerifier strictly on `train_task_ids` & score unseen `test_task_ids`."""
     overlap = train_task_ids & test_task_ids
@@ -349,7 +408,7 @@ def evaluate_verifier_heldout(
     if not train_samples or not test_samples:
         raise ValueError("Both train_samples and test_samples must be non-empty.")
 
-    verifier = LearnedPatchVerifier(random_state=seed)
+    verifier = LearnedPatchVerifier(random_state=seed, model_kind=model_kind)
     verifier.fit(train_samples)
 
     probs = verifier.predict_proba([s.features for s in test_samples])
@@ -395,8 +454,28 @@ def evaluate_verifier_heldout(
         top1_selection_pass_rate=round(top1_hits / num_tasks, 4),
         random_baseline_pass_rate=round(random_hits / num_tasks, 4),
         oracle_pass_rate=round(oracle_hits / num_tasks, 4),
+        brier_score=round(float(brier_score_loss(y_true, probs)), 4),
+        ece_5bin=_compute_ece(y_true, probs),
+        model_kind=model_kind,
         feature_weights=verifier.feature_weights(),
     )
+
+
+def evaluate_verifier_ablation(
+    samples: list[CandidateSample],
+    train_task_ids: set[str],
+    test_task_ids: set[str],
+    seed: int = 42,
+) -> dict[str, VerifierEvalReport]:
+    """Compare LogisticRegression vs HistGradientBoosting calibration & ranking held-out."""
+    return {
+        "logreg": evaluate_verifier_heldout(
+            samples, train_task_ids, test_task_ids, seed=seed, model_kind="logreg"
+        ),
+        "gbdt": evaluate_verifier_heldout(
+            samples, train_task_ids, test_task_ids, seed=seed, model_kind="gbdt"
+        ),
+    }
 
 
 __all__ = [
@@ -404,6 +483,7 @@ __all__ = [
     "CandidateSample",
     "LearnedPatchVerifier",
     "VerifierEvalReport",
+    "evaluate_verifier_ablation",
     "evaluate_verifier_heldout",
     "extract_patch_features",
     "generate_candidate_dataset",

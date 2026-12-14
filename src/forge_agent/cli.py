@@ -32,6 +32,7 @@ from forge_agent.evals.tasks import get_builtin_tasks
 from forge_agent.observability.store import TelemetryStore
 from forge_agent.research import (
     PersistentReflexionMemory,
+    evaluate_verifier_ablation,
     evaluate_verifier_heldout,
     export_flywheel_trajectories,
     generate_candidate_dataset,
@@ -547,15 +548,24 @@ def verifier_eval_cmd(
     train_ids = {t.task_id for t in tasks[:split]}
     test_ids = {t.task_id for t in tasks[split:]}
     report = evaluate_verifier_heldout(samples, train_ids, test_ids)
+    ablation = evaluate_verifier_ablation(samples, train_ids, test_ids)
     save_research_section(cfg.db_path, "verifier", report.model_dump(mode="json"))
-    if json_out:
-        typer.echo(report.model_dump_json(indent=2))
-        return
-    console.print(
-        f"[green]Held-out ROC-AUC:[/green] {report.roc_auc:.4f} | "
-        f"[cyan]Zero-Exec Top-1 Pass Rate:[/cyan] {report.top1_selection_pass_rate:.1%} "
-        f"(vs Random {report.random_baseline_pass_rate:.1%}, Oracle {report.oracle_pass_rate:.1%})"
+    save_research_section(
+        cfg.db_path,
+        "verifier_ablation",
+        {k: v.model_dump(mode="json") for k, v in ablation.items()},
     )
+    if json_out:
+        payload = {k: v.model_dump(mode="json") for k, v in ablation.items()}
+        typer.echo(json.dumps(payload, indent=2))
+        return
+    for k, rep in ablation.items():
+        console.print(
+            f"[green]{k:6s} ROC-AUC={rep.roc_auc:.4f}[/green] | "
+            f"Brier={rep.brier_score:.4f} ECE={rep.ece_5bin:.4f} | "
+            f"[cyan]Top-1={rep.top1_selection_pass_rate:.1%}[/cyan] "
+            f"(Rand={rep.random_baseline_pass_rate:.1%}, Oracle={rep.oracle_pass_rate:.1%})"
+        )
 
 
 @app.command("memory-eval")

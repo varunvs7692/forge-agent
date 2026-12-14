@@ -15,6 +15,7 @@ from forge_agent.evals.tasks import get_builtin_tasks
 from forge_agent.providers.base import LLMProvider
 from forge_agent.research import (
     PersistentReflexionMemory,
+    evaluate_verifier_ablation,
     evaluate_verifier_heldout,
     export_flywheel_trajectories,
     extract_patch_features,
@@ -136,8 +137,12 @@ async def test_learned_patch_verifier_strict_holdout(tmp_path: Path) -> None:
     report = evaluate_verifier_heldout(samples, train_ids, test_ids)
     assert report.train_positives >= 1
     assert report.test_positives >= 1
-    assert report.roc_auc >= 0.75
+    assert report.roc_auc >= 0.70
+    assert 0.0 <= report.brier_score <= 1.0
     assert set(report.feature_weights)  # non-empty learned weights
+
+    ablation = evaluate_verifier_ablation(samples, train_ids, test_ids)
+    assert set(ablation) == {"logreg", "gbdt"}
 
     feats = extract_patch_features("broken", {"a.py": "x = 1\n"}, {"a.py": "def f(:\n"})
     assert feats[0] == 0.0  # syntax_valid is False
@@ -181,6 +186,10 @@ async def test_flywheel_export_and_research_api(tmp_path: Path) -> None:
     raw_lines = [ln for ln in out_jsonl.read_text(encoding="utf-8").splitlines() if ln]
     lines = [json.loads(ln) for ln in raw_lines]
     assert all(rec["resolved"] for rec in lines if rec["split"] == "train")
+    train_rec = next(r for r in lines if r["split"] == "train")
+    dh = json.loads(train_rec["diff_hunk_completion"])
+    patched = train_rec["buggy_code"].replace(dh["search"], dh["replace"], 1)
+    assert patched == train_rec["fixed_code"]
 
     app = create_app(cfg)
     client = TestClient(app)

@@ -10,6 +10,7 @@ from forge_agent.research.flywheel import (
     FlywheelExportReport,
     FlywheelTrajectory,
     export_flywheel_trajectories,
+    extract_minimal_search_replace,
 )
 from forge_agent.research.memory import (
     MemoryAblationReport,
@@ -28,6 +29,7 @@ from forge_agent.research.verifier import (
     CandidateSample,
     LearnedPatchVerifier,
     VerifierEvalReport,
+    evaluate_verifier_ablation,
     evaluate_verifier_heldout,
     extract_patch_features,
     generate_candidate_dataset,
@@ -72,8 +74,10 @@ __all__ = [
     "ReflexionLesson",
     "ScalingStudyReport",
     "VerifierEvalReport",
+    "evaluate_verifier_ablation",
     "evaluate_verifier_heldout",
     "export_flywheel_trajectories",
+    "extract_minimal_search_replace",
     "extract_patch_features",
     "generate_candidate_dataset",
     "load_research_summary",
