@@ -41,6 +41,7 @@ def test_isolated_git_worktree_prevents_dirtying_source_repo(tmp_path: Path) -> 
 
 @pytest.mark.asyncio
 async def test_tracer_supports_otlp_exporter_registration() -> None:
+    pytest.importorskip("opentelemetry.exporter.otlp.proto.http.trace_exporter")
     tracer = RunTracer(
         run_id="otlp_test",
         otlp_endpoint="http://127.0.0.1:4318/v1/traces",

@@ -4,6 +4,8 @@
 - **Model / Solver:** `replay-solver-v1`
 - **Generated:** `2026-12-11T10:56:26.263823+00:00`
 
+> **Note:** Offline deterministic CI mechanics test (`replay-solver-v1`), not a live LLM evaluation. See [`results/real_llm.md`](results/real_llm.md) and [`results/live_multi_agent_ablation.md`](results/live_multi_agent_ablation.md) for live model evaluations.
+
 | Architecture Arm | Pass@1 | Resolved | Mean Cost | Cost / Solved | p50 (ms) | p95 (ms) | Mean Tokens | Mean Steps | Failures |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---|
 | Single-Agent (Grep) | 58.3% | 7/12 | $0.00055 | $0.00094 | 4645.1 | 4854.3 | 3054 | 4.5 | test_failure:5 |

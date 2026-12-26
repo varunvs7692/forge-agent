@@ -39,11 +39,16 @@ Exposes **7 sandboxed tools** over stdio (`forge_polyglot_map`, `forge_repo_map`
   "mcpServers": {
     "forge-agent": {
       "command": "uvx",
-      "args": ["--from", "git+https://github.com/varunvs7692/forge-agent", "forge", "mcp"]
+      "args": ["--from", "git+https://github.com/varunvs7692/forge-agent", "forge", "mcp"],
+      "env": {
+        "FORGE_MCP_ROOT": "/path/to/allowed/workspaces"
+      }
     }
   }
 }
 ```
+
+> **Optional root confinement:** Setting `FORGE_MCP_ROOT` (or `FORGE_WORKSPACE_ROOT`) restricts all 7 MCP tools to workspaces under that directory tree, rejecting NUL bytes, path traversal, and escaping symlinks during `forge_verify_patch`.
 
 ## System Architecture
 
@@ -64,14 +69,14 @@ flowchart TD
 ## Production Engineering Highlights
 
 1. **Polyglot Tree-sitter RepoMap, Neural Code Rerank & Call-Graph** ([`retrieval/`](src/forge_agent/retrieval)):
-   - Parses Python, JavaScript, and TypeScript/TSX modules via native C-backed **`tree-sitter`** grammars into cross-file dependency graphs ranked by **NetworkX PageRank** (`forge repo-map .` -> `58 files / 406 cross-file edges`) plus Python `ast` 2-hop upstream caller impact radius ([`call_graph.py`](src/forge_agent/retrieval/call_graph.py)).
+   - Parses Python, JavaScript, and TypeScript/TSX modules via native C-backed **`tree-sitter`** grammars into cross-file dependency graphs ranked by **NetworkX PageRank** (`forge repo-map .` -> `66 files / 592 cross-file edges`) plus Python `ast` 2-hop upstream caller impact radius ([`call_graph.py`](src/forge_agent/retrieval/call_graph.py)).
    - Fuses **Okapi BM25** + **TF-IDF/SVD** via **Reciprocal Rank Fusion ($k=60$)** + Tree-sitter PageRank, or enables pretrained **`BAAI/bge-small-en-v1.5` + `cross-encoder/ms-marco-MiniLM-L-6-v2`** neural reranking (`RetrievalMode.NEURAL_RERANK`).
    - Packs highest-signal code strictly within `max_context_tokens`.
 2. **Defense-in-Depth Sandbox, AST Critic & Security Benchmark (`SecBench`)** ([`sandbox/`](src/forge_agent/sandbox), [`security_eval.py`](src/forge_agent/evals/security_eval.py)):
    - Workspace path confinement blocking traversal (`..`), absolute paths, and secret files (`.env`, `.pem`, `.key`, `.git/`).
    - Strict command allowlisting (`pytest`, `python -m pytest/unittest`, `ruff check`, `mypy`) rejecting shell chaining (`&&`, `|`, `;`).
    - Pre-apply Python `ast.parse` syntax validation, AST cyclomatic complexity & anti-pattern checks ([`ast_critic.py`](src/forge_agent/sandbox/ast_critic.py)), test-file tamper prevention, secret scanning, and `LocalWorktreeSandbox` or hardened `DockerSandbox`.
-   - `forge sec-eval` verifies **10/10 (100.0%)** adversarial prompt-injection and escape attacks blocked.
+   - `forge sec-eval` verifies **10/10 (100.0%)** author-written guardrail probes blocked (`SecBench`).
 3. **Human-in-the-Loop (HITL) Approval Gate** ([`hitl.py`](src/forge_agent/sandbox/hitl.py)):
    - Pauses execution via async queue (UI/API) or interactive CLI prompt whenever patch blast radius or risk score exceeds policy thresholds.
 4. **OpenTelemetry Observability & Failure Taxonomy** ([`observability/`](src/forge_agent/observability)):
@@ -81,7 +86,7 @@ flowchart TD
    - Supports OpenAI-compatible (`/chat/completions` — OpenAI, Gemini compat, Ollama, vLLM), Anthropic (`/v1/messages`), local HuggingFace **`SmolLM2-135M-Instruct`** tool calling (`FORGE_PROVIDER=local_hf` in [`hf_provider.py`](src/forge_agent/providers/hf_provider.py)), and deterministic `replay-solver-v1` for CI ablations.
    - Exponential jittered retries on 429/5xx + sliding-threshold `CircuitBreaker`.
 6. **MCP Server, Best-of-N Swarm, MCTS UCB1 Tree Search & Live `SWE-bench_Lite`** ([`mcp_server.py`](src/forge_agent/mcp_server.py), [`tree_search.py`](src/forge_agent/agents/tree_search.py), [`swebench.py`](src/forge_agent/evals/swebench.py)):
-   - Exposes `forge_repo_map`, `forge_impact_analysis`, `forge_hybrid_search`, `forge_safe_read`, and non-destructive `forge_verify_patch` over `FastMCP` stdio transport (`forge mcp`).
+   - Exposes all 7 tools (`forge_repo_map`, `forge_impact_analysis`, `forge_hybrid_search`, `forge_polyglot_map`, `forge_code_audit`, `forge_safe_read`, and non-destructive `forge_verify_patch`) over `FastMCP` stdio transport (`forge mcp`), with optional `FORGE_MCP_ROOT` / `FORGE_WORKSPACE_ROOT` confinement.
    - `AgentMode.MCTS_TREE_SEARCH` explores candidate patches across hybrid/neural/BM25 nodes via **UCB1 selection**, expanding child branches with sandbox stderr reflexion traces when tests fail.
    - `forge swebench-lite` / `/api/swebench-lite` pulls verified `princeton-nlp/SWE-bench_Lite` instances directly from HuggingFace (`astropy__astropy-12907`, `astropy__astropy-14182`, `astropy__astropy-14365`).
    - `forge swebench-localize` / `/api/swebench-localize` treeless-clones real GitHub repositories at each task `base_commit`, indexes the checked-out source, and reports Recall@1, Recall@5, MRR, and latency by retrieval mode.
@@ -117,9 +122,9 @@ Executed via [`scripts/eval_real_llm.py`](scripts/eval_real_llm.py) (`--mode mul
 - **Verifier Calibration (`subtle_logic_mutant` holdout, `56` train / `28` test):** `logreg` reaches `0.9942` ROC-AUC / `0.0737` ECE vs **`gbdt` (`HistGradientBoostingClassifier`) `0.9912` ROC-AUC / `100%` Recall / `0.9474` F1 / `0.0391` ECE (`1.88×` tighter calibration)**, both selecting `100%` Top-1 over `50%` random.
 
 ### Honest Analysis of Results
-- **Why Single-Agent lagged (`58.3%`, `$0.00094 / solved`)**: Even though raw per-run spend was lowest (`$0.00055`), grep-only file discovery lacked AST symbol context and baseline tracebacks, missing 5/12 tasks and making effective cost **per solved task 49% higher** than the multi-agent pipeline.
-- **Impact of the Critic Repair Loop (`83.3% -> 100.0%`)**: Disabling the Critic reduced token spend (`2774 vs 3376`), but failed the 2 multi-step edge-case tasks (`task_08_currency_ledger` remainder-penny distribution and `task_12_circuit_breaker` half-open reset), yielding identical Cost/Solved (`$0.00063`) with 16.7% lower reliability.
-- **Note on Offline vs Frontier Evaluation**: `replay-solver-v1` verifies pipeline mechanics, context flow, critic repair, and guardrails deterministically at zero API cost. Set `FORGE_PROVIDER=openai` (or `anthropic`) and pass `--swebench <lite.jsonl>` to benchmark frontier models on external repositories.
+- **Offline CI Mechanics (`replay-solver-v1`) — Single-Agent (`58.3%`, `$0.00094 / solved`) vs Multi-Agent (`100.0%`, `$0.00063 / solved`)**: In the deterministic reference harness, grep-only discovery missed 5/12 tasks and disabling the Critic dropped 2/12 edge-case tasks (`task_08_currency_ledger`, `task_12_circuit_breaker`) from `83.3% -> 100.0%`. These offline numbers validate pipeline mechanics, not frontier LLM capability.
+- **Live Model Signal (`gemini-3.5-flash-lite`, `seed=42`, `n=12`)**: Multi-Agent + Critic improved live pass@1 from `9/12` (`75.0%`) to `12/12` (`100.0%`, `+25.0 pp`) at `+69.1%` token spend (`7,087.1 -> 11,984.6` mean tokens). Because this controlled comparison is a single seed over 12 self-contained tasks, treat it as directional rather than statistically conclusive.
+- **Frontier / External Evaluation**: Set `FORGE_PROVIDER=openai` (or `anthropic`) and pass `--swebench <lite.jsonl>` to benchmark frontier models on external repositories.
 
 ## Real Cloned `SWE-bench_Lite` File Localization (`pallets/flask`, avg 97 `.py` files/repo)
 
@@ -157,7 +162,7 @@ Measured empirically on local CPU ([`src/forge_agent/research/`](src/forge_agent
    - Zero-exec Best-of-N Top-1 selection: **`100.0%` (`4/4`)** vs `50.0%` (`2/4`) random baseline (`pytest` skipped at inference).
 3. **Paired Reflexion Memory Ablation (`forge memory-eval`, SQLite + TF-IDF excluding self-task)**:
    - Unconditional lesson injection added **`+462.6` tokens/task** (`3,375.9 -> 3,838.5`) with **`0.0%` solve-rate gain** at `0.0436` mean cross-task similarity, showing retrieval gating is required before injecting prior lessons.
-4. **Closed-Loop Trajectory Export (`forge export-flywheel`)**: Exports `8/8` passing `train` trajectories (`task_01..08`, mean `3,210.6` tok) + `4` strictly disjoint `eval_heldout` tasks (`task_09..12`) for `lora-forge` distillation (`../RESEARCH_REPORT.md`).
+4. **Closed-Loop Trajectory Export (`forge export-flywheel`)**: Exports `8/8` passing `train` trajectories (`task_01..08`, mean `3,210.6` tok) + `4` strictly disjoint `eval_heldout` tasks (`task_09..12`) for `lora-forge` distillation.
 
 ## Quickstart
 
@@ -198,6 +203,7 @@ forge serve --port 8000
 
 | What Is Proven (Verified Locally) | What Is NOT Proven Here |
 |---|---|
-| End-to-end sandboxed agent loop (`28/36 = 77.8%` live `gemini-3.5-flash-lite` pass@1 across 3 seeds), MCTS UCB1 reflexion, Best-of-N swarm, HITL gating, OTel spans, and `SecBench` (**10/10** attacks blocked). | A full 300-task `SWE-bench_Lite` patch-generation pass rate (live eval ran on the `12` self-contained `forge-bench-v1` tasks via `gemini-3.5-flash-lite` & `SmolLM2-135M`; offline 4-arm ablation uses `replay-solver-v1` CI mechanics test). |
-| Real polyglot `tree-sitter` + PageRank RepoMap and real cloned `pallets/flask` localization (`100% R@5`, `0.528 MRR`) without mocks. | Live hardened Docker (`--network=none`) container execution or live Jaeger OTLP ingestion (`Docker Desktop` daemon was offline on this host). |
-| Standalone `forge` CLI (`locate`, `audit --strict`, `mcp-config`), 7-tool MCP server, Bearer auth, rate limiting, and `/metrics`. | Hosted GitHub Actions workflow execution (CI spec sits in [`ci/github-actions.yml`](ci/github-actions.yml) with `@pytest.mark.slow` filtering until `workflow` token scope is granted). |
+| End-to-end sandboxed agent loop mechanics (`replay-solver-v1` offline CI mechanics test) plus live `gemini-3.5-flash-lite` runs on `forge-bench-v1`: `28/36` (`77.8%`) Single-Agent across 3 seeds ([`results/real_llm.md`](results/real_llm.md)) and `12/12` (`100.0%`) Multi-Agent on `seed=42` ([`results/live_multi_agent_ablation.md`](results/live_multi_agent_ablation.md)). | A full 300-task `SWE-bench_Lite` patch-generation pass rate or multi-seed statistical significance for the Multi-Agent lift (live eval covers `12` self-contained tasks; `replay-solver-v1` does not measure LLM reasoning). |
+| `LocalWorktreeSandbox` process-level hygiene (isolated temp copy, scrubbed secret env vars, allowlisted commands, timeouts) and `SecBench` (**10/10** authored guardrail probes blocked). | Container/kernel isolation (`DockerSandbox` `--network=none` / `--cap-drop=ALL` was unit-tested via argv construction, not run against a live Docker daemon or Jaeger OTLP collector), or defense against an external red-team / prompt-injection suite. |
+| Real polyglot `tree-sitter` + PageRank RepoMap (`forge repo-map .` -> `66 files / 592 cross-file edges`) and real cloned `pallets/flask` localization (`100% R@5`, `0.528 MRR`, `n=6`). | Generalization of localization accuracy across diverse languages/repositories beyond the 6 cloned `pallets/flask` issues. |
+| Standalone `forge` CLI (`locate`, `audit --strict`, `mcp-config`), 7-tool MCP server with optional `FORGE_MCP_ROOT` / `FORGE_WORKSPACE_ROOT` confinement and symlink checks, Bearer auth, rate limiting, and `/metrics`. | Hosted GitHub Actions workflow execution results until [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on GitHub with `@pytest.mark.slow` filtering. |

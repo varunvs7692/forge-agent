@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import tempfile
 from pathlib import Path
@@ -18,9 +19,88 @@ from forge_agent.sandbox.guardrails import (
     GuardrailViolation,
     inspect_patch_safety,
     resolve_safe_path,
+    validate_command,
 )
 from forge_agent.sandbox.runner import LocalWorktreeSandbox
 from forge_agent.toolkit import audit_workspace, locate_relevant_files
+
+
+def _resolve_mcp_workspace(workspace_path: str) -> Path:
+    """Resolve and validate an MCP workspace path, enforcing optional root confinement."""
+    if not isinstance(workspace_path, str) or not workspace_path.strip():
+        raise GuardrailViolation("Empty workspace path is not permitted.")
+    if "\x00" in workspace_path:
+        raise GuardrailViolation("Invalid workspace path: contains NUL byte.")
+
+    raw_root = (
+        os.environ.get("FORGE_MCP_ROOT") or os.environ.get("FORGE_WORKSPACE_ROOT") or ""
+    ).strip()
+    root: Path | None = None
+    if raw_root:
+        if "\x00" in raw_root:
+            raise GuardrailViolation("Invalid MCP root configuration.")
+        try:
+            root = Path(raw_root).expanduser().resolve()
+        except (OSError, ValueError) as exc:
+            raise GuardrailViolation(f"Invalid MCP root configuration: {exc}") from exc
+
+    try:
+        candidate = Path(workspace_path.strip()).expanduser()
+        ws = (
+            candidate.resolve()
+            if candidate.is_absolute() or root is None
+            else (root / candidate).resolve()
+        )
+    except (OSError, ValueError) as exc:
+        raise GuardrailViolation(f"Invalid workspace path: {exc}") from exc
+
+    if root is not None:
+        try:
+            ws.relative_to(root)
+        except ValueError as exc:
+            raise GuardrailViolation(
+                f"Workspace path escapes configured MCP root: {workspace_path}"
+            ) from exc
+
+    if not ws.exists() or not ws.is_dir():
+        raise FileNotFoundError(f"Workspace not found: {workspace_path}")
+    return ws
+
+
+def _check_workspace_symlinks(ws: Path) -> None:
+    """Reject symlinks inside non-ignored workspace paths that escape `ws`."""
+    root = ws.resolve()
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        base = Path(dirpath)
+        kept_dirs: list[str] = []
+        for dirname in dirnames:
+            if dirname in IGNORED_DIRS:
+                continue
+            entry = base / dirname
+            if entry.is_symlink():
+                target = entry.resolve(strict=False)
+                try:
+                    target.relative_to(root)
+                except ValueError as exc:
+                    rel = entry.relative_to(root).as_posix()
+                    raise GuardrailViolation(
+                        f"Symlink escapes workspace root: {rel}"
+                    ) from exc
+            else:
+                kept_dirs.append(dirname)
+        dirnames[:] = kept_dirs
+
+        for filename in filenames:
+            entry = base / filename
+            if entry.is_symlink():
+                target = entry.resolve(strict=False)
+                try:
+                    target.relative_to(root)
+                except ValueError as exc:
+                    rel = entry.relative_to(root).as_posix()
+                    raise GuardrailViolation(
+                        f"Symlink escapes workspace root: {rel}"
+                    ) from exc
 
 
 def build_mcp_server() -> FastMCP:
@@ -36,9 +116,12 @@ def build_mcp_server() -> FastMCP:
     @mcp.tool()
     def forge_repo_map(workspace_path: str, max_files: int = 25) -> str:
         """Return an AST symbol and reverse-dependency summary of a Python repository."""
-        ws = Path(workspace_path).resolve()
-        if not ws.exists() or not ws.is_dir():
-            return json.dumps({"error": f"Workspace not found: {workspace_path}"})
+        try:
+            ws = _resolve_mcp_workspace(workspace_path)
+        except GuardrailViolation as exc:
+            return json.dumps({"blocked": True, "reason": str(exc)})
+        except FileNotFoundError as exc:
+            return json.dumps({"error": str(exc)})
         repo_map = build_repo_map(ws)
         return repo_map.render_summary(max_files=max_files)
 
@@ -49,9 +132,12 @@ def build_mcp_server() -> FastMCP:
         max_hops: int = 2,
     ) -> str:
         """Analyze direct and transitive callers of a symbol across files using AST CallGraph."""
-        ws = Path(workspace_path).resolve()
-        if not ws.exists() or not ws.is_dir():
-            return json.dumps({"error": f"Workspace not found: {workspace_path}"})
+        try:
+            ws = _resolve_mcp_workspace(workspace_path)
+        except GuardrailViolation as exc:
+            return json.dumps({"blocked": True, "reason": str(exc)})
+        except FileNotFoundError as exc:
+            return json.dumps({"error": str(exc)})
         graph = CallGraph.from_workspace(ws)
         report = graph.impact_radius(symbol_name=symbol_name, max_hops=max_hops)
         return report.model_dump_json(indent=2)
@@ -64,9 +150,12 @@ def build_mcp_server() -> FastMCP:
         mode: str = "hybrid_rrf",
     ) -> str:
         """Search a repository using GREP, BM25, or Hybrid RRF + AST dependency scoring."""
-        ws = Path(workspace_path).resolve()
-        if not ws.exists() or not ws.is_dir():
-            return json.dumps({"error": f"Workspace not found: {workspace_path}"})
+        try:
+            ws = _resolve_mcp_workspace(workspace_path)
+        except GuardrailViolation as exc:
+            return json.dumps({"blocked": True, "reason": str(exc)})
+        except FileNotFoundError as exc:
+            return json.dumps({"error": str(exc)})
         try:
             ret_mode = RetrievalMode(mode)
         except ValueError:
@@ -77,9 +166,12 @@ def build_mcp_server() -> FastMCP:
     @mcp.tool()
     def forge_polyglot_map(workspace_path: str, top_k: int = 15) -> str:
         """Build a polyglot Tree-sitter (Python/JS/TS/TSX) + NetworkX PageRank RepoMap."""
-        ws = Path(workspace_path).resolve()
-        if not ws.exists() or not ws.is_dir():
-            return json.dumps({"error": f"Workspace not found: {workspace_path}"})
+        try:
+            ws = _resolve_mcp_workspace(workspace_path)
+        except GuardrailViolation as exc:
+            return json.dumps({"blocked": True, "reason": str(exc)})
+        except FileNotFoundError as exc:
+            return json.dumps({"error": str(exc)})
         pmap = build_polyglot_pagerank_map(ws)
         ranked = sorted(pmap.pagerank_scores.items(), key=lambda kv: -kv[1])[: max(1, top_k)]
         return json.dumps(
@@ -106,9 +198,12 @@ def build_mcp_server() -> FastMCP:
         include_tests: bool = False,
     ) -> str:
         """Audit a repo for hardcoded secrets, shell risks, AST complexity, and hotspots."""
-        ws = Path(workspace_path).resolve()
-        if not ws.exists() or not ws.is_dir():
-            return json.dumps({"error": f"Workspace not found: {workspace_path}"})
+        try:
+            ws = _resolve_mcp_workspace(workspace_path)
+        except GuardrailViolation as exc:
+            return json.dumps({"blocked": True, "reason": str(exc)})
+        except FileNotFoundError as exc:
+            return json.dumps({"error": str(exc)})
         report = audit_workspace(ws, max_files=max_files, include_tests=include_tests)
         return report.model_dump_json(indent=2)
 
@@ -120,11 +215,13 @@ def build_mcp_server() -> FastMCP:
         end_line: int = 120,
     ) -> str:
         """Read a line range from a workspace file with traversal and secret guardrails."""
-        ws = Path(workspace_path).resolve()
         try:
+            ws = _resolve_mcp_workspace(workspace_path)
             target = resolve_safe_path(ws, rel_path)
         except GuardrailViolation as exc:
             return json.dumps({"blocked": True, "reason": str(exc)})
+        except FileNotFoundError as exc:
+            return json.dumps({"error": str(exc)})
         if not target.exists() or not target.is_file():
             return json.dumps({"error": f"File not found: {rel_path}"})
         lines = target.read_text(encoding="utf-8").splitlines()
@@ -142,12 +239,15 @@ def build_mcp_server() -> FastMCP:
         test_command: str = "pytest -q",
     ) -> str:
         """Safely verify a candidate patch inside an isolated temp copy without mutating source."""
-        ws = Path(workspace_path).resolve()
         try:
+            ws = _resolve_mcp_workspace(workspace_path)
             target = resolve_safe_path(ws, rel_path)
+            validate_command(test_command)
         except GuardrailViolation as exc:
             return json.dumps({"verified": False, "blocked": True, "reason": str(exc)})
-        if not target.exists():
+        except FileNotFoundError as exc:
+            return json.dumps({"verified": False, "reason": str(exc)})
+        if not target.exists() or not target.is_file():
             return json.dumps({"verified": False, "reason": f"File not found: {rel_path}"})
 
         old_content = target.read_text(encoding="utf-8")
@@ -166,12 +266,18 @@ def build_mcp_server() -> FastMCP:
                 }
             )
 
+        try:
+            _check_workspace_symlinks(ws)
+        except GuardrailViolation as exc:
+            return json.dumps({"verified": False, "blocked": True, "reason": str(exc)})
+
         tmp = Path(tempfile.mkdtemp(prefix="forge_mcp_verify_"))
         try:
             shutil.copytree(
                 ws,
                 tmp / "repo",
                 ignore=shutil.ignore_patterns(*IGNORED_DIRS),
+                ignore_dangling_symlinks=True,
             )
             repo_copy = tmp / "repo"
             copy_target = resolve_safe_path(repo_copy, rel_path)

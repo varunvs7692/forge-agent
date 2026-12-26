@@ -54,21 +54,32 @@ _EXTRA_BLOCKED_SEGMENTS = (".ssh", ".aws", ".gnupg", "/etc/", "/root/")
 
 def _resolve_confined_dir(raw_path: str, allowed_root: Path) -> Path:
     """Confine a requested workspace path strictly inside `allowed_root`."""
+    if "\x00" in raw_path:
+        raise HTTPException(status_code=400, detail="Invalid workspace path: contains NUL byte.")
     normalized = raw_path.strip().replace("\\", "/").lower()
     for pat in (*SENSITIVE_PATH_PATTERNS, *_EXTRA_BLOCKED_SEGMENTS):
         if pat in normalized:
             raise HTTPException(status_code=403, detail=f"Blocked sensitive path pattern: {pat}")
 
     root = allowed_root.resolve()
-    p = Path(raw_path).expanduser()
-    candidate = p.resolve() if p.is_absolute() else (root / p).resolve()
     try:
-        candidate.relative_to(root)
+        p = Path(raw_path).expanduser()
+        candidate = p.resolve() if p.is_absolute() else (root / p).resolve()
+    except (OSError, ValueError) as exc:
+        raise HTTPException(
+            status_code=400, detail=f"Invalid workspace directory: {raw_path}"
+        ) from exc
+    try:
+        rel = candidate.relative_to(root)
     except ValueError as exc:
         raise HTTPException(
             status_code=403,
             detail="Path escapes allowed workspace root.",
         ) from exc
+    rel_lower = rel.as_posix().lower()
+    for pat in SENSITIVE_PATH_PATTERNS:
+        if pat in rel_lower:
+            raise HTTPException(status_code=403, detail=f"Blocked sensitive path pattern: {pat}")
     if not candidate.exists() or not candidate.is_dir():
         raise HTTPException(status_code=400, detail=f"Invalid workspace directory: {raw_path}")
     return candidate
@@ -172,6 +183,11 @@ def create_app(settings: ForgeSettings | None = None) -> FastAPI:
 
     @app.post("/api/runs")
     async def start_run(req: StartRunRequest) -> dict[str, str]:
+        validated_workspace = (
+            _resolve_confined_dir(req.workspace_path, workspace_root)
+            if req.workspace_path
+            else None
+        )
         run_id = f"run_{uuid.uuid4().hex[:10]}"
         run_history[run_id] = []
 
@@ -193,12 +209,6 @@ def create_app(settings: ForgeSettings | None = None) -> FastAPI:
             on_request=_on_hitl,
         )
         active_brokers[run_id] = broker
-
-        validated_workspace = (
-            _resolve_confined_dir(req.workspace_path, workspace_root)
-            if req.workspace_path
-            else None
-        )
 
         async def _execute() -> None:
             tmp_dir: Path | None = None
