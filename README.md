@@ -1,6 +1,7 @@
 # Forge Agent (`v0.3.0`) — Polyglot Code Intelligence CLI, IDE MCP Tool & Coding Pipeline
 
 [![CI](https://github.com/varunvs7692/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/varunvs7692/forge-agent/actions/workflows/ci.yml)
+[![M8ven Score](https://m8ven.ai/badge/mcp/varunvs7692-forge-agent-v44fzw?v=e78ee827d0d5a9381bc8b8521904f58c)](https://m8ven.ai/mcp/varunvs7692-forge-agent-v44fzw?s=readme)
 
 ![Live Forge Agent OTel Waterfall, Syntax Diff & Tree-sitter Console](docs/console_agents.png)
 
