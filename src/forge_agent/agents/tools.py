@@ -6,10 +6,13 @@ import json
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 from forge_agent.core.models import FailureMode, RetrievalMode, ToolCall, ToolResult
 from forge_agent.observability.tracer import RunTracer
 from forge_agent.retrieval.ast_map import IGNORED_DIRS
 from forge_agent.retrieval.hybrid_retriever import HybridCodeRetriever
+from forge_agent.retrieval.rag_bench_client import RagBenchClient
 from forge_agent.sandbox.guardrails import (
     GuardrailViolation,
     compute_unified_diff,
@@ -111,6 +114,7 @@ class ToolRegistry:
         tracer: RunTracer,
         timeout_sec: int = 30,
         allow_test_edits: bool = False,
+        rag_bench_client: RagBenchClient | None = None,
     ) -> None:
         self.run_id = run_id
         self.workspace = workspace.resolve()
@@ -121,6 +125,7 @@ class ToolRegistry:
         self.tracer = tracer
         self.timeout_sec = timeout_sec
         self.allow_test_edits = allow_test_edits
+        self.rag_bench_client = rag_bench_client
         self.original_snapshots: dict[str, str] = {}
         self.modified_files: set[str] = set()
         self.last_test_output: str = ""
@@ -152,7 +157,7 @@ class ToolRegistry:
                 if call.name == "list_files":
                     result = self._list_files(call)
                 elif call.name == "search_code":
-                    result = self._search_code(call)
+                    result = await self._search_code(call)
                 elif call.name == "read_file_range":
                     result = self._read_file_range(call)
                 elif call.name == "apply_patch":
@@ -220,7 +225,7 @@ class ToolRegistry:
             output="\n".join(paths) if paths else "(empty directory)",
         )
 
-    def _search_code(self, call: ToolCall) -> ToolResult:
+    async def _search_code(self, call: ToolCall) -> ToolResult:
         query = str(call.arguments.get("query", "")).strip()
         if not query:
             return ToolResult(
@@ -241,12 +246,39 @@ class ToolRegistry:
             }
             for h in hits
         ]
+        metadata: dict[str, Any] = {"paths": [h.path for h in hits]}
+        output_obj: Any = payload
+
+        if self.rag_bench_client is not None:
+            try:
+                ext_hits = await self.rag_bench_client.query(query=query, top_k=top_k)
+            except (httpx.HTTPError, ValueError):
+                metadata["rag_bench_status"] = "unavailable"
+            else:
+                if ext_hits:
+                    ext_payload = [
+                        {
+                            "source": h.source,
+                            "doc_id": h.doc_id,
+                            "chunk_id": h.chunk_id,
+                            "heading_path": h.heading_path,
+                            "score": h.score,
+                            "excerpt": h.excerpt,
+                        }
+                        for h in ext_hits
+                    ]
+                    metadata["rag_bench_status"] = "ok"
+                    metadata["external_docs"] = ext_payload
+                    output_obj = {"results": payload, "external_docs": ext_payload}
+                else:
+                    metadata["rag_bench_status"] = "empty"
+
         return ToolResult(
             tool_call_id=call.id,
             name=call.name,
             success=True,
-            output=json.dumps(payload, indent=2),
-            metadata={"paths": [h.path for h in hits]},
+            output=json.dumps(output_obj, indent=2),
+            metadata=metadata,
         )
 
     def _read_file_range(self, call: ToolCall) -> ToolResult:

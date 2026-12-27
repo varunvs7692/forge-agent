@@ -6,14 +6,19 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class ForgeSettings(BaseSettings):
     """Runtime configuration for Forge Agent."""
 
-    model_config = SettingsConfigDict(env_prefix="FORGE_", env_file=".env", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_prefix="FORGE_",
+        env_file=".env",
+        extra="ignore",
+        populate_by_name=True,
+    )
 
     provider: Literal["replay", "local_hf", "openai", "anthropic", "ollama"] = "replay"
     model: str = "replay-solver-v1"
@@ -38,6 +43,15 @@ class ForgeSettings(BaseSettings):
     api_key: str | None = None
     rate_limit_rpm: int = 240
     allowed_workspace_root: Path | None = None
+    rag_bench_url: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("FORGE_RAG_BENCH_URL", "RAG_BENCH_URL"),
+    )
+    rag_bench_api_key: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("FORGE_RAG_BENCH_API_KEY", "RAG_BENCH_API_KEY"),
+    )
+    rag_bench_timeout_sec: float = Field(default=5.0, gt=0.0, le=60.0)
     cors_origins: list[str] = Field(
         default_factory=lambda: [
             "http://127.0.0.1:3000",

@@ -30,6 +30,7 @@ from forge_agent.providers.base import LLMProvider
 from forge_agent.providers.factory import build_provider
 from forge_agent.retrieval.ast_map import iter_repo_files
 from forge_agent.retrieval.hybrid_retriever import HybridCodeRetriever
+from forge_agent.retrieval.rag_bench_client import RagBenchClient
 from forge_agent.sandbox.guardrails import PatchAssessment
 from forge_agent.sandbox.hitl import ApprovalBroker, ApprovalPolicy
 from forge_agent.sandbox.runner import SandboxBackend, build_sandbox
@@ -72,6 +73,7 @@ async def run_workspace_task(
     persist: bool = True,
     enable_reflexion_memory: bool = False,
     memory_db_path: Path | None = None,
+    rag_bench_client: RagBenchClient | None = None,
 ) -> tuple[RunMetrics, list[SpanRecord]]:
     """Run an agent pipeline on a workspace directory and verify final tests in sandbox."""
     cfg = settings or get_settings()
@@ -114,6 +116,9 @@ async def run_workspace_task(
 
     started = time.perf_counter()
     retriever = HybridCodeRetriever(workspace)
+    active_rag_bench = (
+        rag_bench_client if rag_bench_client is not None else RagBenchClient.from_settings(cfg)
+    )
     tools = ToolRegistry(
         run_id=actual_run_id,
         workspace=workspace,
@@ -123,6 +128,7 @@ async def run_workspace_task(
         approval_broker=broker,
         tracer=tracer,
         timeout_sec=cfg.sandbox_timeout_sec,
+        rag_bench_client=active_rag_bench,
     )
 
     async with tracer.span(

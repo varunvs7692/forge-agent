@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import shutil
 import tempfile
 import uuid
+from collections import OrderedDict, deque
 from collections.abc import AsyncIterator
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import FastAPI, HTTPException
+import httpx
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
@@ -44,12 +47,19 @@ from forge_agent.research import (
     run_test_time_scaling_study,
     save_research_section,
 )
+from forge_agent.retrieval.rag_bench_client import RagBenchClient
 from forge_agent.retrieval.treesitter_map import build_polyglot_pagerank_map
 from forge_agent.sandbox.guardrails import SENSITIVE_PATH_PATTERNS
 from forge_agent.sandbox.hitl import ApprovalBroker, ApprovalPolicy
 
 STATIC_INDEX = Path(__file__).parent / "static" / "index.html"
 _EXTRA_BLOCKED_SEGMENTS = (".ssh", ".aws", ".gnupg", "/etc/", "/root/")
+_MAX_RUN_HISTORY = 128
+_MAX_EVENTS_PER_RUN = 500
+_MAX_QUEUES_PER_RUN = 16
+_MAX_QUEUE_SIZE = 500
+_MAX_TRACKED_RUN_QUEUES = 128
+_TERMINAL_EVENT_TYPES = frozenset({"run_complete", "error"})
 
 
 def _resolve_confined_dir(raw_path: str, allowed_root: Path) -> Path:
@@ -113,15 +123,31 @@ class AblationRunRequest(BaseModel):
     concurrency: int = Field(default=3, ge=1, le=8)
 
 
-def create_app(settings: ForgeSettings | None = None) -> FastAPI:
+class RagQueryPayload(BaseModel):
+    """Optional knowledge query forwarded to rag-bench when RAG_BENCH_URL is set."""
+
+    query: str = Field(..., min_length=2)
+    top_k: int = Field(default=5, ge=1, le=12)
+    strategy: str = "hybrid_rrf_rerank"
+    use_cache: bool = True
+
+
+def create_app(
+    settings: ForgeSettings | None = None,
+    rag_bench_client: RagBenchClient | None = None,
+) -> FastAPI:
     """Construct and configure the Forge Agent FastAPI application."""
     cfg = settings or get_settings()
     store = TelemetryStore(cfg.db_path)
     workspace_root = (cfg.allowed_workspace_root or Path.cwd()).resolve()
     builtin_tasks = {t.task_id: t for t in get_builtin_tasks()}
+    active_rag_bench = (
+        rag_bench_client if rag_bench_client is not None else RagBenchClient.from_settings(cfg)
+    )
 
     run_queues: dict[str, list[asyncio.Queue[dict[str, Any]]]] = {}
-    run_history: dict[str, list[dict[str, Any]]] = {}
+    run_history: OrderedDict[str, deque[dict[str, Any]]] = OrderedDict()
+    active_runs: set[str] = set()
     background_tasks: set[asyncio.Task[Any]] = set()
     active_brokers: dict[str, ApprovalBroker] = {}
 
@@ -148,10 +174,33 @@ def create_app(settings: ForgeSettings | None = None) -> FastAPI:
         allow_headers=["*"],
     )
 
+    def _ensure_run_history(run_id: str) -> deque[dict[str, Any]]:
+        if run_id in run_history:
+            run_history.move_to_end(run_id)
+            return run_history[run_id]
+        bucket: deque[dict[str, Any]] = deque(maxlen=_MAX_EVENTS_PER_RUN)
+        run_history[run_id] = bucket
+        while len(run_history) > _MAX_RUN_HISTORY:
+            evict_key = next(
+                (k for k in run_history if k not in active_runs and k != run_id),
+                None,
+            )
+            if evict_key is None:
+                evict_key = next(iter(run_history))
+                if evict_key == run_id:
+                    break
+            run_history.pop(evict_key, None)
+        return bucket
+
     def _publish_event(run_id: str, event: dict[str, Any]) -> None:
-        run_history.setdefault(run_id, []).append(event)
-        for q in run_queues.get(run_id, []):
-            q.put_nowait(event)
+        history = _ensure_run_history(run_id)
+        history.append(event)
+        for q in list(run_queues.get(run_id, ())):
+            if q.full():
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    q.get_nowait()
+            with contextlib.suppress(asyncio.QueueFull):
+                q.put_nowait(event)
 
     @app.get("/", response_class=HTMLResponse)
     async def dashboard() -> HTMLResponse:
@@ -166,6 +215,7 @@ def create_app(settings: ForgeSettings | None = None) -> FastAPI:
             "provider": cfg.provider,
             "model": cfg.model,
             "sandbox": cfg.sandbox_backend,
+            "rag_bench": "enabled" if active_rag_bench is not None else "disabled",
         }
 
     @app.get("/api/tasks")
@@ -189,7 +239,8 @@ def create_app(settings: ForgeSettings | None = None) -> FastAPI:
             else None
         )
         run_id = f"run_{uuid.uuid4().hex[:10]}"
-        run_history[run_id] = []
+        active_runs.add(run_id)
+        _ensure_run_history(run_id)
 
         async def _on_hitl(apr: ApprovalRequest) -> None:
             _publish_event(
@@ -212,6 +263,14 @@ def create_app(settings: ForgeSettings | None = None) -> FastAPI:
 
         async def _execute() -> None:
             tmp_dir: Path | None = None
+            saw_terminal = False
+
+            def _emit(ev: dict[str, Any]) -> None:
+                nonlocal saw_terminal
+                if ev.get("type") in _TERMINAL_EVENT_TYPES:
+                    saw_terminal = True
+                _publish_event(run_id, ev)
+
             try:
                 if validated_workspace is not None:
                     workspace = validated_workspace
@@ -221,9 +280,12 @@ def create_app(settings: ForgeSettings | None = None) -> FastAPI:
                 else:
                     task = builtin_tasks.get(req.task_id or "")
                     if task is None:
-                        _publish_event(
-                            run_id,
-                            {"type": "error", "message": f"Unknown task_id: {req.task_id}"},
+                        _emit(
+                            {
+                                "type": "error",
+                                "run_id": run_id,
+                                "message": f"Unknown task_id: {req.task_id}",
+                            }
                         )
                         return
                     tmp_dir = Path(tempfile.mkdtemp(prefix=f"forge_api_{run_id}_"))
@@ -233,7 +295,7 @@ def create_app(settings: ForgeSettings | None = None) -> FastAPI:
                     task_id = task.task_id
                     test_cmd = task.test_command
 
-                await run_workspace_task(
+                metrics, _spans = await run_workspace_task(
                     workspace=workspace,
                     issue_description=issue,
                     task_id=task_id,
@@ -244,10 +306,38 @@ def create_app(settings: ForgeSettings | None = None) -> FastAPI:
                     approval_broker=broker,
                     settings=cfg,
                     run_id=run_id,
-                    event_sink=lambda ev: _publish_event(run_id, ev),
+                    event_sink=_emit,
+                    rag_bench_client=active_rag_bench,
                 )
+                if not saw_terminal:
+                    _emit(
+                        {
+                            "type": "error",
+                            "run_id": run_id,
+                            "failure_mode": metrics.failure_mode.value,
+                            "message": metrics.error or "Run ended without completion event.",
+                        }
+                    )
+            except Exception as exc:
+                if not saw_terminal:
+                    _emit(
+                        {
+                            "type": "error",
+                            "run_id": run_id,
+                            "message": f"Run failed: {exc}",
+                        }
+                    )
             finally:
+                active_runs.discard(run_id)
                 active_brokers.pop(run_id, None)
+                if not saw_terminal:
+                    _emit(
+                        {
+                            "type": "error",
+                            "run_id": run_id,
+                            "message": "Run terminated before completion.",
+                        }
+                    )
                 if tmp_dir is not None:
                     shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -257,7 +347,9 @@ def create_app(settings: ForgeSettings | None = None) -> FastAPI:
         return {"run_id": run_id, "status": "running"}
 
     @app.get("/api/runs")
-    async def list_runs(limit: int = 30) -> list[RunMetrics]:
+    async def list_runs(
+        limit: Annotated[int, Query(ge=1, le=200)] = 30,
+    ) -> list[RunMetrics]:
         return store.list_runs(limit=limit)
 
     @app.get("/api/runs/{run_id}")
@@ -273,25 +365,84 @@ def create_app(settings: ForgeSettings | None = None) -> FastAPI:
 
     @app.get("/api/runs/{run_id}/events")
     async def stream_run_events(run_id: str) -> EventSourceResponse:
-        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-        for existing in run_history.get(run_id, []):
-            q.put_nowait(existing)
+        in_history = run_id in run_history
+        is_active = run_id in active_runs
+
+        if not in_history and not is_active:
+            stored_run = store.get_run(run_id)
+            if stored_run is None:
+                raise HTTPException(status_code=404, detail="Run not found")
+
+            async def _historical_gen() -> AsyncIterator[dict[str, str]]:
+                payload = {
+                    "type": "run_complete",
+                    "run_id": run_id,
+                    "resolved": stored_run.resolved,
+                    "failure_mode": stored_run.failure_mode.value,
+                    "historical": True,
+                    "run": stored_run.model_dump(mode="json"),
+                }
+                yield {
+                    "event": "run_complete",
+                    "data": json.dumps(payload),
+                }
+
+            return EventSourceResponse(_historical_gen())
+
+        snapshot = list(run_history.get(run_id, ()))
+        has_terminal = any(ev.get("type") in _TERMINAL_EVENT_TYPES for ev in snapshot)
+        if has_terminal or not is_active:
+
+            async def _replay_gen() -> AsyncIterator[dict[str, str]]:
+                for event in snapshot:
+                    yield {
+                        "event": str(event.get("type", "message")),
+                        "data": json.dumps(event),
+                    }
+                    if event.get("type") in _TERMINAL_EVENT_TYPES:
+                        break
+
+            return EventSourceResponse(_replay_gen())
+
+        existing_queues = run_queues.get(run_id, [])
+        if len(existing_queues) >= _MAX_QUEUES_PER_RUN:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many concurrent event streams for this run.",
+            )
+        if run_id not in run_queues and len(run_queues) >= _MAX_TRACKED_RUN_QUEUES:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many concurrent event streams.",
+            )
+
+        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=_MAX_QUEUE_SIZE)
         run_queues.setdefault(run_id, []).append(q)
 
         async def _gen() -> AsyncIterator[dict[str, str]]:
             try:
+                for event in snapshot:
+                    yield {
+                        "event": str(event.get("type", "message")),
+                        "data": json.dumps(event),
+                    }
+                    if event.get("type") in _TERMINAL_EVENT_TYPES:
+                        return
                 while True:
                     event = await q.get()
                     yield {
                         "event": str(event.get("type", "message")),
                         "data": json.dumps(event),
                     }
-                    if event.get("type") in {"run_complete", "error"}:
+                    if event.get("type") in _TERMINAL_EVENT_TYPES:
                         break
             finally:
-                queues = run_queues.get(run_id, [])
-                if q in queues:
-                    queues.remove(q)
+                queues = run_queues.get(run_id)
+                if queues is not None:
+                    if q in queues:
+                        queues.remove(q)
+                    if not queues:
+                        run_queues.pop(run_id, None)
 
         return EventSourceResponse(_gen())
 
@@ -362,8 +513,10 @@ def create_app(settings: ForgeSettings | None = None) -> FastAPI:
         }
 
     @app.get("/api/swebench-lite")
-    async def swebench_lite_endpoint(limit: int = 6) -> dict[str, Any]:
-        tasks = fetch_swebench_lite(limit=min(limit, 15))
+    async def swebench_lite_endpoint(
+        limit: Annotated[int, Query(ge=1, le=15)] = 6,
+    ) -> dict[str, Any]:
+        tasks = fetch_swebench_lite(limit=limit)
         return {
             "count": len(tasks),
             "tasks": [
@@ -377,12 +530,39 @@ def create_app(settings: ForgeSettings | None = None) -> FastAPI:
         }
 
     @app.post("/api/swebench-localize")
-    async def swebench_localize_endpoint(limit: int = 4) -> dict[str, Any]:
+    async def swebench_localize_endpoint(
+        limit: Annotated[int, Query(ge=1, le=8)] = 4,
+    ) -> dict[str, Any]:
         rows = evaluate_swebench_localization(
-            limit=min(limit, 8),
+            limit=limit,
             modes=(RetrievalMode.BM25, RetrievalMode.HYBRID_RRF, RetrievalMode.NEURAL_RERANK),
         )
         return {"summaries": [asdict(r) for r in rows]}
+
+    @app.post("/api/rag/query")
+    async def rag_query_endpoint(payload: RagQueryPayload) -> dict[str, Any]:
+        if active_rag_bench is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Optional RAG_BENCH_URL is not configured.",
+            )
+        try:
+            hits = await active_rag_bench.query(
+                query=payload.query,
+                top_k=payload.top_k,
+                strategy=payload.strategy,
+                use_cache=payload.use_cache,
+            )
+        except (httpx.HTTPError, ValueError) as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"rag-bench upstream error: {exc}",
+            ) from exc
+        return {
+            "source": "rag_bench",
+            "count": len(hits),
+            "results": [h.model_dump(mode="json") for h in hits],
+        }
 
     @app.get("/api/research/summary")
     async def get_research_summary_endpoint() -> dict[str, Any]:
@@ -394,7 +574,9 @@ def create_app(settings: ForgeSettings | None = None) -> FastAPI:
         }
 
     @app.post("/api/research/run")
-    async def run_research_endpoint(limit: int = 12) -> dict[str, Any]:
+    async def run_research_endpoint(
+        limit: Annotated[int, Query(ge=1, le=50)] = 12,
+    ) -> dict[str, Any]:
         tasks = list(builtin_tasks.values())[: min(limit, len(builtin_tasks))]
         scaling = await run_test_time_scaling_study(
             tasks=tasks,
