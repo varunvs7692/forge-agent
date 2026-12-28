@@ -7,6 +7,7 @@ import json
 import threading
 import time
 from collections import deque
+from collections.abc import MutableMapping
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -106,7 +107,7 @@ def test_rate_limiter_prunes_stale_clients_and_handles_zero_rpm(tmp_path: Path) 
 
         status_holder: dict[str, int] = {}
 
-        async def _send(msg: dict[str, Any]) -> None:
+        async def _send(msg: MutableMapping[str, Any]) -> None:
             if msg["type"] == "http.response.start":
                 status_holder["code"] = int(msg["status"])
 
@@ -332,7 +333,7 @@ async def test_sse_concurrent_caps_backpressure_and_cancellation(tmp_path: Path)
             await disconnect.wait()
             return {"type": "http.disconnect"}
 
-        async def _send(message: dict[str, Any]) -> None:
+        async def _send(message: MutableMapping[str, Any]) -> None:
             if message["type"] == "http.response.start":
                 status_holder["code"] = int(message["status"])
                 status_ready.set()

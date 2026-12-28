@@ -7,7 +7,7 @@ import json
 import httpx
 import pytest
 
-from forge_agent.core.models import LLMMessage, ToolCall
+from forge_agent.core.models import LLMMessage, LLMResponse, ToolCall
 from forge_agent.providers.anthropic_provider import AnthropicProvider
 from forge_agent.providers.base import (
     CircuitBreaker,
@@ -22,7 +22,7 @@ from forge_agent.providers.openai_compat import OpenAICompatProvider
 async def test_circuit_breaker_opens_and_recovers() -> None:
     breaker = CircuitBreaker(failure_threshold=2, cooldown_sec=60.0)
 
-    async def _fail() -> None:  # type: ignore[return]
+    async def _fail() -> LLMResponse:
         raise ProviderTransientError("429")
 
     for _ in range(2):

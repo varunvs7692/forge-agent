@@ -113,7 +113,7 @@ async def test_persistent_reflexion_memory_and_ablation(tmp_path: Path) -> None:
     assert all(les.task_id != "task_b" for les, _ in hits)
 
     tasks = get_builtin_tasks()[:2]
-    cfg = ForgeSettings(db_path=str(db_path), trace_jsonl_path=str(tmp_path / "traces.jsonl"))
+    cfg = ForgeSettings(db_path=db_path, trace_jsonl_path=tmp_path / "traces.jsonl")
     report = await run_memory_ablation(tasks=tasks, memory=mem, settings=cfg)
     assert report.dataset_size == 2
     assert report.lessons_stored == 2
@@ -123,7 +123,7 @@ async def test_persistent_reflexion_memory_and_ablation(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_learned_patch_verifier_strict_holdout(tmp_path: Path) -> None:
     tasks = get_builtin_tasks()[:3]
-    cfg = ForgeSettings(db_path=str(tmp_path / "telemetry.db"))
+    cfg = ForgeSettings(db_path=tmp_path / "telemetry.db")
     samples = await generate_candidate_dataset(tasks=tasks, settings=cfg)
     assert len(samples) >= 15
 
@@ -151,7 +151,7 @@ async def test_learned_patch_verifier_strict_holdout(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_scaling_study_and_mock_neural_pass_at_k(tmp_path: Path) -> None:
     tasks = get_builtin_tasks()[:2]
-    cfg = ForgeSettings(db_path=str(tmp_path / "telemetry.db"))
+    cfg = ForgeSettings(db_path=tmp_path / "telemetry.db")
     curve, breakdowns, meta = await run_neural_pass_at_k_eval(
         tasks=tasks[:1],
         provider=_MockStochasticPatchProvider(),
@@ -172,7 +172,7 @@ async def test_scaling_study_and_mock_neural_pass_at_k(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_flywheel_export_and_research_api(tmp_path: Path) -> None:
     tasks = get_builtin_tasks()[:3]
-    cfg = ForgeSettings(db_path=str(tmp_path / "telemetry.db"))
+    cfg = ForgeSettings(db_path=tmp_path / "telemetry.db")
     out_jsonl = tmp_path / "fw.jsonl"
     export_report = await export_flywheel_trajectories(
         tasks=tasks,
@@ -207,7 +207,7 @@ async def test_flywheel_export_and_research_api(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_real_smollm2_neural_pass_at_k_slow(tmp_path: Path) -> None:
     tasks = get_builtin_tasks()[:1]
-    cfg = ForgeSettings(db_path=str(tmp_path / "telemetry.db"))
+    cfg = ForgeSettings(db_path=tmp_path / "telemetry.db")
     curve, _breakdowns, meta = await run_neural_pass_at_k_eval(
         tasks=tasks,
         settings=cfg,

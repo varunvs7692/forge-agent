@@ -161,7 +161,7 @@ async def test_api_polyglot_map_relative_path_and_mcts_hitl(
     monkeypatch.chdir(tmp_path)
     (tmp_path / "demo.py").write_text("def ping() -> int:\n    return 1\n", encoding="utf-8")
 
-    client = TestClient(create_app(ForgeSettings(db_path=str(tmp_path / "forge.db"))))
+    client = TestClient(create_app(ForgeSettings(db_path=tmp_path / "forge.db")))
     resp = client.get("/api/polyglot-map")
     assert resp.status_code == 200
     assert resp.json()["files_indexed"] == 1
@@ -183,7 +183,7 @@ async def test_api_polyglot_map_relative_path_and_mcts_hitl(
         task=task,
         mode=AgentMode.MCTS_TREE_SEARCH,
         approval_broker=rejected_broker,
-        settings=ForgeSettings(db_path=str(tmp_path / "hitl.db")),
+        settings=ForgeSettings(db_path=tmp_path / "hitl.db"),
     )
     assert metrics.resolved is False
     assert metrics.failure_mode == FailureMode.HITL_REJECTED
