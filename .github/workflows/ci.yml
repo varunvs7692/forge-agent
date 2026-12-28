@@ -26,3 +26,28 @@ jobs:
         run: pytest -m "not slow" -q --cov=forge_agent --cov-report=term-missing
       - name: Smoke test 4-arm ablation benchmark
         run: forge ablate --limit 4
+
+  dogfood-action:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run Forge Agent PR Auditor action on src/
+        id: dogfood
+        uses: ./
+        with:
+          path: src
+          strict: 'true'
+          max-files: '80'
+          include-tests: 'false'
+          comment-pr: 'false'
+      - name: Assert action outputs
+        shell: bash
+        env:
+          FILES: ${{ steps.dogfood.outputs.files-scanned }}
+          EDGES: ${{ steps.dogfood.outputs.cross-file-edges }}
+          HIGH: ${{ steps.dogfood.outputs.high-risk-count }}
+        run: |
+          echo "files-scanned=${FILES} cross-file-edges=${EDGES} high-risk-count=${HIGH}"
+          test "${FILES}" -gt 0
+          test "${EDGES}" -gt 0
+          test "${HIGH}" -eq 0
