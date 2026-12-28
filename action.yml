@@ -1,0 +1,150 @@
+name: 'Forge Agent PR Auditor'
+description: 'Run polyglot Tree-sitter PageRank code/security audit (forge audit) on any repo and post an optional PR summary comment.'
+author: 'Varun Sahu'
+
+branding:
+  icon: 'shield'
+  color: 'blue'
+
+inputs:
+  path:
+    description: 'Repository path to audit.'
+    required: false
+    default: '.'
+  strict:
+    description: 'Fail the check (exit code 1) if high-risk findings are detected.'
+    required: false
+    default: 'true'
+  max-files:
+    description: 'Maximum source files to scan.'
+    required: false
+    default: '80'
+  include-tests:
+    description: 'Also scan test and fixture files.'
+    required: false
+    default: 'false'
+  comment-pr:
+    description: 'Post or update a summary comment on pull requests (requires pull-requests: write permission).'
+    required: false
+    default: 'false'
+  python-version:
+    description: 'Python version used to run forge-agent.'
+    required: false
+    default: '3.11'
+
+outputs:
+  high-risk-count:
+    description: 'Number of high-risk findings detected.'
+    value: ${{ steps.audit.outputs.high_risk_count }}
+  warning-count:
+    description: 'Number of warning findings detected.'
+    value: ${{ steps.audit.outputs.warning_count }}
+  files-scanned:
+    description: 'Number of source files scanned.'
+    value: ${{ steps.audit.outputs.files_scanned }}
+  cross-file-edges:
+    description: 'Number of cross-file Tree-sitter dependency edges indexed.'
+    value: ${{ steps.audit.outputs.cross_file_edges }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v7
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install forge-agent
+      shell: bash
+      run: |
+        python -m pip install --upgrade pip
+        if [ -f "${{ github.action_path }}/pyproject.toml" ]; then
+          pip install --no-cache-dir "${{ github.action_path }}"
+        else
+          pip install --no-cache-dir "git+https://github.com/varunvs7692/forge-agent"
+        fi
+
+    - name: Run Forge Agent audit
+      id: audit
+      shell: bash
+      env:
+        FORGE_PATH: ${{ inputs.path }}
+        FORGE_STRICT: ${{ inputs.strict }}
+        FORGE_MAX_FILES: ${{ inputs.max-files }}
+        FORGE_INCLUDE_TESTS: ${{ inputs.include-tests }}
+      run: |
+        set -euo pipefail
+        ARGS=("${FORGE_PATH}" "--max-files" "${FORGE_MAX_FILES}" "--json")
+        if [ "${FORGE_INCLUDE_TESTS}" = "true" ]; then
+          ARGS+=("--include-tests")
+        fi
+
+        forge audit "${ARGS[@]}" > "${RUNNER_TEMP}/forge_audit.json"
+
+        python - <<'PY'
+        import json, os, pathlib
+
+        report = json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "forge_audit.json").read_text(encoding="utf-8"))
+        high = int(report.get("high_risk_count", 0))
+        warn = int(report.get("warning_count", 0))
+        files = int(report.get("files_scanned", 0))
+        edges = int(report.get("cross_file_edges", 0))
+        langs = ", ".join(report.get("languages_detected", [])) or "none"
+        findings = list(report.get("findings", []))
+
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+            out.write(f"high_risk_count={high}\n")
+            out.write(f"warning_count={warn}\n")
+            out.write(f"files_scanned={files}\n")
+            out.write(f"cross_file_edges={edges}\n")
+
+        status = "FAIL" if (os.environ.get("FORGE_STRICT") == "true" and high > 0) else "PASS"
+        lines = [
+            "<!-- forge-agent-audit -->",
+            f"### Forge Agent Audit — **{status}**",
+            "",
+            f"- **Files scanned:** `{files}` ({langs})",
+            f"- **Cross-file edges:** `{edges}`",
+            f"- **High-risk findings:** `{high}` | **Warnings:** `{warn}`",
+        ]
+        if findings:
+            lines.extend(["", "| Severity | File | Rule | Detail |", "|---|---|---|---|"])
+            for f in findings[:20]:
+                sev = "HIGH" if f.get("severity") == "high" else "WARN"
+                path = str(f.get("path", "")).replace("|", "\\|")
+                rule = str(f.get("rule", "")).replace("|", "\\|")
+                detail = str(f.get("detail", "")).replace("|", "\\|").replace("\n", " ")
+                lines.append(f"| `{sev}` | `{path}` | `{rule}` | {detail} |")
+            if len(findings) > 20:
+                lines.append(f"\n_...and {len(findings) - 20} more finding(s)._")
+
+        md = "\n".join(lines) + "\n"
+        pathlib.Path(os.environ["RUNNER_TEMP"], "forge_audit.md").write_text(md, encoding="utf-8")
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summ:
+            summ.write(md)
+        print(md)
+        PY
+
+    - name: Comment on pull request
+      if: inputs.comment-pr == 'true' && github.event_name == 'pull_request'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+      run: |
+        set -euo pipefail
+        if [ -n "${PR_NUMBER}" ]; then
+          gh pr comment "${PR_NUMBER}" --body-file "${RUNNER_TEMP}/forge_audit.md" --edit-last || \
+            gh pr comment "${PR_NUMBER}" --body-file "${RUNNER_TEMP}/forge_audit.md"
+        fi
+
+    - name: Enforce strict audit gate
+      if: inputs.strict == 'true'
+      shell: bash
+      env:
+        HIGH_RISK: ${{ steps.audit.outputs.high_risk_count }}
+      run: |
+        if [ "${HIGH_RISK}" -gt 0 ]; then
+          echo "::error::Forge Agent strict audit found ${HIGH_RISK} high-risk finding(s)."
+          exit 1
+        fi

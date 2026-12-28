@@ -50,6 +50,25 @@ Exposes **7 sandboxed tools** over stdio (`forge_polyglot_map`, `forge_repo_map`
 
 > **Optional root confinement:** Setting `FORGE_MCP_ROOT` (or `FORGE_WORKSPACE_ROOT`) restricts all 7 MCP tools to workspaces under that directory tree, rejecting NUL bytes, path traversal, and escaping symlinks during `forge_verify_patch`.
 
+### Drop-in GitHub Action PR Auditor ([`action.yml`](action.yml))
+Run `forge audit --strict` + Tree-sitter PageRank blast-radius checks on any PR directly on your own GitHub Actions runner (zero hosted infra required):
+
+```yaml
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  forge-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: varunvs7692/forge-agent@main
+        with:
+          strict: 'true'
+          comment-pr: 'true'
+```
+
 ## System Architecture
 
 ```mermaid
@@ -206,4 +225,4 @@ forge serve --port 8000
 | End-to-end sandboxed agent loop mechanics (`replay-solver-v1` offline CI mechanics test) plus live `gemini-3.5-flash-lite` runs on `forge-bench-v1`: `28/36` (`77.8%`) Single-Agent across 3 seeds ([`results/real_llm.md`](results/real_llm.md)) and `12/12` (`100.0%`) Multi-Agent on `seed=42` ([`results/live_multi_agent_ablation.md`](results/live_multi_agent_ablation.md)). | A full 300-task `SWE-bench_Lite` patch-generation pass rate or multi-seed statistical significance for the Multi-Agent lift (live eval covers `12` self-contained tasks; `replay-solver-v1` does not measure LLM reasoning). |
 | `LocalWorktreeSandbox` process-level hygiene (isolated temp copy, scrubbed secret env vars, allowlisted commands, timeouts) and `SecBench` (**10/10** authored guardrail probes blocked). | Container/kernel isolation (`DockerSandbox` `--network=none` / `--cap-drop=ALL` was unit-tested via argv construction, not run against a live Docker daemon or Jaeger OTLP collector), or defense against an external red-team / prompt-injection suite. |
 | Real polyglot `tree-sitter` + PageRank RepoMap (`forge repo-map .` -> `66 files / 592 cross-file edges`) and real cloned `pallets/flask` localization (`100% R@5`, `0.528 MRR`, `n=6`). | Generalization of localization accuracy across diverse languages/repositories beyond the 6 cloned `pallets/flask` issues. |
-| Standalone `forge` CLI (`locate`, `audit --strict`, `mcp-config`), 7-tool MCP server with optional `FORGE_MCP_ROOT` / `FORGE_WORKSPACE_ROOT` confinement and symlink checks, Bearer auth, rate limiting, and `/metrics`. | Hosted GitHub Actions workflow execution results until [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on GitHub with `@pytest.mark.slow` filtering. |
+| Standalone `forge` CLI (`locate`, `audit --strict`, `mcp-config`), reusable [`action.yml`](action.yml) PR Auditor, 7-tool MCP server with optional `FORGE_MCP_ROOT` / `FORGE_WORKSPACE_ROOT` confinement and symlink checks, Bearer auth, rate limiting, and `/metrics`. | Live GitHub Actions CI passes on [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (`ruff`, `mypy --strict`, `pytest -m "not slow"`, `forge ablate --limit 4`, 0 annotations); external third-party PR usage of `action.yml` is not yet benchmarked. |
