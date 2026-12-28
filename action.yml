@@ -111,9 +111,9 @@ runs:
             lines.extend(["", "| Severity | File | Rule | Detail |", "|---|---|---|---|"])
             for f in findings[:20]:
                 sev = "HIGH" if f.get("severity") == "high" else "WARN"
-                path = str(f.get("path", "")).replace("|", "\\|")
-                rule = str(f.get("rule", "")).replace("|", "\\|")
-                detail = str(f.get("detail", "")).replace("|", "\\|").replace("\n", " ")
+                path = str(f.get("path", "")).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+                rule = str(f.get("rule", "")).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+                detail = str(f.get("detail", "")).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
                 lines.append(f"| `{sev}` | `{path}` | `{rule}` | {detail} |")
             if len(findings) > 20:
                 lines.append(f"\n_...and {len(findings) - 20} more finding(s)._")

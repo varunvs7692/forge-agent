@@ -85,6 +85,52 @@ def _extract_name(node: Node, src: bytes) -> str:
     return ""
 
 
+def _extract_file_symbols(
+    parser: Parser,
+    raw: bytes,
+    lang_name: str,
+    rel: str,
+    symbol_owners: dict[str, set[str]],
+) -> tuple[list[PolyglotSymbol], list[str]]:
+    tree = parser.parse(raw)
+    syms: list[PolyglotSymbol] = []
+    idents: list[str] = []
+
+    for node in _walk_nodes(tree.root_node):
+        if node.type in _DEF_NODE_TYPES:
+            sym_name = _extract_name(node, raw)
+            if sym_name and len(sym_name) >= 2:
+                syms.append(
+                    PolyglotSymbol(
+                        name=sym_name,
+                        kind=node.type,
+                        language=lang_name,
+                        path=rel,
+                        start_line=int(node.start_point[0]) + 1,
+                    )
+                )
+                symbol_owners.setdefault(sym_name, set()).add(rel)
+        elif node.type in {"identifier", "property_identifier", "type_identifier"}:
+            ident = raw[node.start_byte : node.end_byte].decode("utf-8", errors="ignore")
+            if len(ident) >= 2:
+                idents.append(ident)
+    return syms, idents
+
+
+def _build_dependency_edges(
+    file_identifiers: dict[str, list[str]],
+    symbol_owners: dict[str, set[str]],
+) -> list[tuple[str, str, int]]:
+    edge_weights: dict[tuple[str, str], int] = {}
+    for src_file, idents in file_identifiers.items():
+        for ident in idents:
+            for dst_file in symbol_owners.get(ident, set()):
+                if dst_file != src_file:
+                    key = (src_file, dst_file)
+                    edge_weights[key] = edge_weights.get(key, 0) + 1
+    return [(u, v, w) for (u, v), w in edge_weights.items()]
+
+
 def build_polyglot_pagerank_map(workspace: Path) -> PolyglotRepoMap:
     """Parse Python, JS, and TS/TSX files via Tree-sitter and rank centrality with PageRank."""
     ws = workspace.resolve()
@@ -107,30 +153,7 @@ def build_polyglot_pagerank_map(workspace: Path) -> PolyglotRepoMap:
             continue
         rel = path.relative_to(ws).as_posix()
         langs_seen.add(lang_name)
-
-        tree = parsers[lang_name].parse(raw)
-        syms: list[PolyglotSymbol] = []
-        idents: list[str] = []
-
-        for node in _walk_nodes(tree.root_node):
-            if node.type in _DEF_NODE_TYPES:
-                sym_name = _extract_name(node, raw)
-                if sym_name and len(sym_name) >= 2:
-                    syms.append(
-                        PolyglotSymbol(
-                            name=sym_name,
-                            kind=node.type,
-                            language=lang_name,
-                            path=rel,
-                            start_line=int(node.start_point[0]) + 1,
-                        )
-                    )
-                    symbol_owners.setdefault(sym_name, set()).add(rel)
-            elif node.type in {"identifier", "property_identifier", "type_identifier"}:
-                ident = raw[node.start_byte : node.end_byte].decode("utf-8", errors="ignore")
-                if len(ident) >= 2:
-                    idents.append(ident)
-
+        syms, idents = _extract_file_symbols(parsers[lang_name], raw, lang_name, rel, symbol_owners)
         symbols_by_file[rel] = syms
         file_identifiers[rel] = idents
 
@@ -138,18 +161,9 @@ def build_polyglot_pagerank_map(workspace: Path) -> PolyglotRepoMap:
     for fpath in symbols_by_file:
         graph.add_node(fpath)
 
-    edge_weights: dict[tuple[str, str], int] = {}
-    for src_file, idents in file_identifiers.items():
-        for ident in idents:
-            for dst_file in symbol_owners.get(ident, set()):
-                if dst_file != src_file:
-                    key = (src_file, dst_file)
-                    edge_weights[key] = edge_weights.get(key, 0) + 1
-
-    edges: list[tuple[str, str, int]] = []
-    for (u, v), w in edge_weights.items():
+    edges = _build_dependency_edges(file_identifiers, symbol_owners)
+    for u, v, w in edges:
         graph.add_edge(u, v, weight=float(w))
-        edges.append((u, v, w))
 
     pagerank: dict[str, float] = {}
     if graph.number_of_nodes() > 0:

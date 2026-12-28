@@ -48,6 +48,94 @@ def _ucb1(node: MCTSNode, total_visits: int, exploration: float = 1.2) -> float:
     return node.mean_reward + exploration * math.sqrt(math.log(max(1, total_visits)) / node.visits)
 
 
+def _compute_patch_reward(diff_txt: str, resolved: bool) -> float:
+    if not resolved:
+        return 0.15 if diff_txt else 0.0
+    changed_lines = sum(
+        1
+        for ln in diff_txt.splitlines()
+        if (ln.startswith("+") or ln.startswith("-"))
+        and not ln.startswith("+++")
+        and not ln.startswith("---")
+    )
+    return 1.0 - min(0.25, 0.004 * changed_lines)
+
+
+def _apply_node_files(workspace: Path, repo_copy: Path, rel_paths: list[str]) -> None:
+    for rel in rel_paths:
+        src = repo_copy / rel
+        if src.exists():
+            dst = workspace / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+
+
+async def _run_mcts_rollout(
+    rollout_idx: int,
+    chosen: MCTSNode,
+    workspace: Path,
+    repo_copy: Path,
+    issue_description: str,
+    test_command: str,
+    provider: LLMProvider,
+    sandbox: SandboxBackend,
+    tracer: RunTracer,
+    cfg: ForgeSettings,
+) -> tuple[AgentExecutionOutcome, list[str], str, float, bool, str]:
+    eff_issue = (
+        f"{issue_description}\n\n[MCTS Reflexion Hint]\n{chosen.reflection_hint}"
+        if chosen.reflection_hint
+        else issue_description
+    )
+    cand_tracer = RunTracer(run_id=f"{tracer.run_id}_mcts{rollout_idx}")
+    cand_tools = ToolRegistry(
+        run_id=f"{tracer.run_id}_mcts{rollout_idx}",
+        workspace=repo_copy,
+        retriever=HybridCodeRetriever(repo_copy),
+        retrieval_mode=chosen.retrieval_mode,
+        sandbox=sandbox,
+        approval_broker=ApprovalBroker(ApprovalPolicy(require_hitl=False)),
+        tracer=cand_tracer,
+        timeout_sec=cfg.sandbox_timeout_sec,
+    )
+    async with tracer.span(
+        f"mcts.rollout.{chosen.node_id}",
+        stage="mcts",
+        attributes={"retrieval_mode": chosen.retrieval_mode.value},
+    ) as sp:
+        outcome = await run_multi_agent(
+            issue_description=eff_issue,
+            test_command=test_command,
+            provider=provider,
+            tools=cand_tools,
+            tracer=cand_tracer,
+            retrieval_mode=chosen.retrieval_mode,
+            enable_critic=chosen.enable_critic,
+            max_steps=cfg.max_steps,
+            max_repairs=cfg.max_repairs,
+            max_cost_usd=cfg.max_cost_usd,
+            max_context_tokens=cfg.max_context_tokens,
+        )
+        verify = await sandbox.run_command(
+            workspace=repo_copy,
+            command=test_command,
+            timeout_sec=cfg.sandbox_timeout_sec,
+        )
+        resolved = verify.exit_code == 0 and not verify.timed_out
+        diff_txt = cand_tools.build_cumulative_diff()
+        reward = _compute_patch_reward(diff_txt, resolved)
+        sp.set_attribute("mcts.reward", reward)
+        sp.set_attribute("mcts.resolved", resolved)
+        return (
+            outcome,
+            sorted(cand_tools.modified_files),
+            diff_txt,
+            reward,
+            resolved,
+            verify.combined_output[-350:],
+        )
+
+
 async def run_mcts_tree_search(
     workspace: Path,
     issue_description: str,
@@ -76,130 +164,70 @@ async def run_mcts_tree_search(
             tmp = Path(tempfile.mkdtemp(prefix=f"forge_mcts_{rollout_idx}_"))
             temp_dirs.append(tmp)
             repo_copy = tmp / "repo"
-            shutil.copytree(
+            shutil.copytree(workspace, repo_copy, ignore=shutil.ignore_patterns(*IGNORED_DIRS))
+
+            outcome, files, diff_txt, reward, resolved, stderr_hint = await _run_mcts_rollout(
+                rollout_idx,
+                chosen,
                 workspace,
                 repo_copy,
-                ignore=shutil.ignore_patterns(*IGNORED_DIRS),
+                issue_description,
+                test_command,
+                provider,
+                sandbox,
+                tracer,
+                cfg,
             )
 
-            eff_issue = (
-                f"{issue_description}\n\n[MCTS Reflexion Hint]\n{chosen.reflection_hint}"
-                if chosen.reflection_hint
-                else issue_description
+            chosen.visits += 1
+            chosen.total_reward += reward
+            chosen.resolved = resolved
+            chosen.outcome = outcome
+            chosen.files = files
+            chosen.diff = diff_txt
+            chosen.repo_copy = repo_copy
+            total_visits += 1
+            total_usage = total_usage.add(outcome.usage)
+            total_cost += outcome.cost_usd
+
+            trace_nodes.append(
+                {
+                    "rollout": rollout_idx,
+                    "node_id": chosen.node_id,
+                    "retrieval_mode": chosen.retrieval_mode.value,
+                    "reward": round(reward, 4),
+                    "resolved": resolved,
+                }
             )
-            cand_tracer = RunTracer(run_id=f"{tracer.run_id}_mcts{rollout_idx}")
-            cand_tools = ToolRegistry(
-                run_id=f"{tracer.run_id}_mcts{rollout_idx}",
-                workspace=repo_copy,
-                retriever=HybridCodeRetriever(repo_copy),
-                retrieval_mode=chosen.retrieval_mode,
-                sandbox=sandbox,
-                approval_broker=ApprovalBroker(ApprovalPolicy(require_hitl=False)),
-                tracer=cand_tracer,
-                timeout_sec=cfg.sandbox_timeout_sec,
+
+            if resolved:
+                _apply_node_files(workspace, repo_copy, files)
+                final_out = AgentExecutionOutcome(
+                    failure_mode=FailureMode.NONE,
+                    steps=outcome.steps,
+                    repairs=rollout_idx,
+                    usage=total_usage,
+                    cost_usd=round(total_cost, 6),
+                    summary=(
+                        f"MCTS winning node={chosen.node_id} (rollout {rollout_idx + 1}, "
+                        f"reward={reward:.3f}). {outcome.summary}"
+                    ),
+                )
+                return final_out, files, diff_txt, trace_nodes
+
+            # Failure expansion: spawn child branch carrying traceback hint
+            frontier.append(
+                MCTSNode(
+                    node_id=f"{chosen.node_id}_repair_{rollout_idx}",
+                    retrieval_mode=RetrievalMode.HYBRID_RRF,
+                    enable_critic=True,
+                    reflection_hint=f"Previous attempt failed tests:\n{stderr_hint}",
+                )
             )
-
-            async with tracer.span(
-                f"mcts.rollout.{chosen.node_id}",
-                stage="mcts",
-                attributes={"retrieval_mode": chosen.retrieval_mode.value},
-            ) as sp:
-                outcome = await run_multi_agent(
-                    issue_description=eff_issue,
-                    test_command=test_command,
-                    provider=provider,
-                    tools=cand_tools,
-                    tracer=cand_tracer,
-                    retrieval_mode=chosen.retrieval_mode,
-                    enable_critic=chosen.enable_critic,
-                    max_steps=cfg.max_steps,
-                    max_repairs=cfg.max_repairs,
-                    max_cost_usd=cfg.max_cost_usd,
-                    max_context_tokens=cfg.max_context_tokens,
-                )
-                verify = await sandbox.run_command(
-                    workspace=repo_copy,
-                    command=test_command,
-                    timeout_sec=cfg.sandbox_timeout_sec,
-                )
-                resolved = verify.exit_code == 0 and not verify.timed_out
-                diff_txt = cand_tools.build_cumulative_diff()
-                changed_lines = sum(
-                    1
-                    for ln in diff_txt.splitlines()
-                    if (ln.startswith("+") or ln.startswith("-"))
-                    and not ln.startswith("+++")
-                    and not ln.startswith("---")
-                )
-                reward = (
-                    1.0 - min(0.25, 0.004 * changed_lines)
-                    if resolved
-                    else (0.15 if diff_txt else 0.0)
-                )
-
-                chosen.visits += 1
-                chosen.total_reward += reward
-                chosen.resolved = resolved
-                chosen.outcome = outcome
-                chosen.files = sorted(cand_tools.modified_files)
-                chosen.diff = diff_txt
-                chosen.repo_copy = repo_copy
-                total_visits += 1
-                total_usage = total_usage.add(outcome.usage)
-                total_cost += outcome.cost_usd
-                sp.set_attribute("mcts.reward", reward)
-                sp.set_attribute("mcts.resolved", resolved)
-
-                trace_nodes.append(
-                    {
-                        "rollout": rollout_idx,
-                        "node_id": chosen.node_id,
-                        "retrieval_mode": chosen.retrieval_mode.value,
-                        "reward": round(reward, 4),
-                        "resolved": resolved,
-                    }
-                )
-
-                if resolved:
-                    # Copy winning patch into primary workspace immediately
-                    for rel in chosen.files or []:
-                        src = repo_copy / rel
-                        if src.exists():
-                            dst = workspace / rel
-                            dst.parent.mkdir(parents=True, exist_ok=True)
-                            dst.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
-                    final_out = AgentExecutionOutcome(
-                        failure_mode=FailureMode.NONE,
-                        steps=outcome.steps,
-                        repairs=rollout_idx,
-                        usage=total_usage,
-                        cost_usd=round(total_cost, 6),
-                        summary=(
-                            f"MCTS winning node={chosen.node_id} (rollout {rollout_idx + 1}, "
-                            f"reward={reward:.3f}). {outcome.summary}"
-                        ),
-                    )
-                    return final_out, chosen.files or [], diff_txt, trace_nodes
-
-                # Failure expansion: spawn child branch carrying traceback hint
-                stderr_hint = verify.combined_output[-350:]
-                frontier.append(
-                    MCTSNode(
-                        node_id=f"{chosen.node_id}_repair_{rollout_idx}",
-                        retrieval_mode=RetrievalMode.HYBRID_RRF,
-                        enable_critic=True,
-                        reflection_hint=f"Previous attempt failed tests:\n{stderr_hint}",
-                    )
-                )
 
         best = max(frontier, key=lambda n: n.mean_reward)
         if best.outcome is not None and best.repo_copy is not None and best.files:
-            for rel in best.files:
-                src = best.repo_copy / rel
-                if src.exists():
-                    dst = workspace / rel
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    dst.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+            _apply_node_files(workspace, best.repo_copy, best.files)
         return (
             AgentExecutionOutcome(
                 failure_mode=FailureMode.NONE if best.resolved else FailureMode.TEST_FAILURE,

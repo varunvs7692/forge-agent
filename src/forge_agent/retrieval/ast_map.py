@@ -78,6 +78,48 @@ def _format_args(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
     return ", ".join(args)
 
 
+def _symbol_from_function(
+    node: ast.FunctionDef | ast.AsyncFunctionDef, *, class_name: str | None = None
+) -> SymbolInfo:
+    is_async = isinstance(node, ast.AsyncFunctionDef)
+    prefix = "async def " if is_async else "def "
+    if class_name:
+        name = f"{class_name}.{node.name}"
+        kind = "method"
+        doc_limit = 120
+    else:
+        name = node.name
+        kind = "async_function" if is_async else "function"
+        doc_limit = 160
+    return SymbolInfo(
+        name=name,
+        kind=kind,
+        start_line=node.lineno,
+        end_line=node.end_lineno or node.lineno,
+        signature=f"{prefix}{name}({_format_args(node)})",
+        docstring=(ast.get_docstring(node) or "")[:doc_limit],
+    )
+
+
+def _symbols_from_class(node: ast.ClassDef) -> list[SymbolInfo]:
+    bases = [ast.unparse(b) for b in node.bases] if node.bases else []
+    sig = f"class {node.name}({', '.join(bases)})" if bases else f"class {node.name}"
+    out = [
+        SymbolInfo(
+            name=node.name,
+            kind="class",
+            start_line=node.lineno,
+            end_line=node.end_lineno or node.lineno,
+            signature=sig,
+            docstring=(ast.get_docstring(node) or "")[:160],
+        )
+    ]
+    for item in node.body:
+        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            out.append(_symbol_from_function(item, class_name=node.name))
+    return out
+
+
 def parse_python_file(rel_path: str, source: str) -> FileSymbols:
     """Parse a Python source file into symbols and import targets."""
     lines = source.count("\n") + (1 if source else 0)
@@ -91,50 +133,13 @@ def parse_python_file(rel_path: str, source: str) -> FileSymbols:
 
     for node in tree.body:
         if isinstance(node, ast.Import):
-            for alias in node.names:
-                imports.append(alias.name)
-        elif isinstance(node, ast.ImportFrom):
-            if node.module:
-                imports.append(node.module)
+            imports.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imports.append(node.module)
         elif isinstance(node, ast.ClassDef):
-            bases = [ast.unparse(b) for b in node.bases] if node.bases else []
-            sig = f"class {node.name}({', '.join(bases)})" if bases else f"class {node.name}"
-            symbols.append(
-                SymbolInfo(
-                    name=node.name,
-                    kind="class",
-                    start_line=node.lineno,
-                    end_line=node.end_lineno or node.lineno,
-                    signature=sig,
-                    docstring=(ast.get_docstring(node) or "")[:160],
-                )
-            )
-            for item in node.body:
-                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    prefix = "async def " if isinstance(item, ast.AsyncFunctionDef) else "def "
-                    symbols.append(
-                        SymbolInfo(
-                            name=f"{node.name}.{item.name}",
-                            kind="method",
-                            start_line=item.lineno,
-                            end_line=item.end_lineno or item.lineno,
-                            signature=f"{prefix}{node.name}.{item.name}({_format_args(item)})",
-                            docstring=(ast.get_docstring(item) or "")[:120],
-                        )
-                    )
+            symbols.extend(_symbols_from_class(node))
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            kind = "async_function" if isinstance(node, ast.AsyncFunctionDef) else "function"
-            prefix = "async def " if isinstance(node, ast.AsyncFunctionDef) else "def "
-            symbols.append(
-                SymbolInfo(
-                    name=node.name,
-                    kind=kind,
-                    start_line=node.lineno,
-                    end_line=node.end_lineno or node.lineno,
-                    signature=f"{prefix}{node.name}({_format_args(node)})",
-                    docstring=(ast.get_docstring(node) or "")[:160],
-                )
-            )
+            symbols.append(_symbol_from_function(node))
 
     return FileSymbols(path=rel_path, imports=imports, symbols=symbols, lines=lines)
 
