@@ -135,6 +135,36 @@ def compute_unified_diff(path: str, old_content: str, new_content: str) -> str:
     )
 
 
+def _count_diff_lines_changed(diff: str) -> int:
+    """Count added/removed content lines in a unified diff string."""
+    return sum(
+        1
+        for line in diff.splitlines()
+        if (line.startswith("+") or line.startswith("-"))
+        and not line.startswith("+++")
+        and not line.startswith("---")
+    )
+
+
+def _scan_suspicious_patterns(
+    old_content: str,
+    new_content: str,
+) -> tuple[list[str], float, bool, str | None]:
+    """Return newly introduced suspicious pattern labels, max risk, and optional block."""
+    labels: list[str] = []
+    risk = 0.0
+    blocked = False
+    block_reason: str | None = None
+    for label, pattern in SUSPICIOUS_CODE_PATTERNS:
+        if pattern.search(new_content) and not pattern.search(old_content):
+            labels.append(label)
+            risk = max(risk, 0.9)
+            if label == "hardcoded_secret":
+                blocked = True
+                block_reason = "Hardcoded secret pattern detected in patch."
+    return labels, risk, blocked, block_reason
+
+
 def inspect_patch_safety(
     path: str,
     old_content: str,
@@ -143,13 +173,7 @@ def inspect_patch_safety(
 ) -> PatchAssessment:
     """Analyze syntax, suspicious patterns, and blast radius of a candidate patch."""
     diff = compute_unified_diff(path, old_content, new_content)
-    lines_changed = sum(
-        1
-        for line in diff.splitlines()
-        if (line.startswith("+") or line.startswith("-"))
-        and not line.startswith("+++")
-        and not line.startswith("---")
-    )
+    lines_changed = _count_diff_lines_changed(diff)
 
     reasons: list[str] = []
     risk = min(0.5, lines_changed / 120.0)
@@ -173,13 +197,14 @@ def inspect_patch_safety(
             reasons.append("python_syntax_error")
             risk = max(risk, 0.85)
 
-    for label, pattern in SUSPICIOUS_CODE_PATTERNS:
-        if pattern.search(new_content) and not pattern.search(old_content):
-            reasons.append(label)
-            risk = max(risk, 0.9)
-            if label == "hardcoded_secret":
-                blocked = True
-                block_reason = "Hardcoded secret pattern detected in patch."
+    pat_labels, pat_risk, pat_blocked, pat_block_reason = _scan_suspicious_patterns(
+        old_content, new_content
+    )
+    reasons.extend(pat_labels)
+    risk = max(risk, pat_risk)
+    if pat_blocked:
+        blocked = True
+        block_reason = pat_block_reason
 
     if lines_changed > 40:
         reasons.append("large_blast_radius")

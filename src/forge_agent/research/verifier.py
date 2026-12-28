@@ -105,6 +105,18 @@ def _check_python_syntax(code: str) -> bool:
     return True
 
 
+def _collect_diff_lines(old_txt: str, new_txt: str) -> tuple[list[str], list[str]]:
+    """Return (added_lines, removed_lines) from a unified diff without header markers."""
+    added: list[str] = []
+    removed: list[str] = []
+    for line in difflib.unified_diff(old_txt.splitlines(), new_txt.splitlines(), lineterm=""):
+        if line.startswith("+") and not line.startswith("+++"):
+            added.append(line[1:])
+        elif line.startswith("-") and not line.startswith("---"):
+            removed.append(line[1:])
+    return added, removed
+
+
 def extract_patch_features(
     issue_text: str,
     before_files: dict[str, str],
@@ -136,16 +148,9 @@ def extract_patch_features(
                 antipattern_total += len(critic.issues)
         safety = inspect_patch_safety(rel, old_txt, new_txt)
         max_risk = max(max_risk, safety.risk_score)
-        diff = difflib.unified_diff(
-            old_txt.splitlines(),
-            new_txt.splitlines(),
-            lineterm="",
-        )
-        for line in diff:
-            if line.startswith("+") and not line.startswith("+++"):
-                added_lines.append(line[1:])
-            elif line.startswith("-") and not line.startswith("---"):
-                removed_lines.append(line[1:])
+        added, removed = _collect_diff_lines(old_txt, new_txt)
+        added_lines.extend(added)
+        removed_lines.extend(removed)
 
     issue_tokens = {tok.lower() for tok in _IDENT_RE.findall(issue_text)}
     added_blob = "\n".join(added_lines)
