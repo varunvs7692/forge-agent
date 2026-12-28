@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import re
 import threading
 import time
 from collections import defaultdict, deque
@@ -13,6 +14,7 @@ from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoin
 
 _KNOWN_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
 _MAX_TRACKED_CLIENTS = 1024
+_PROM_METRIC_NAME_RE = re.compile(r"^[a-zA-Z_:][a-zA-Z0-9_:]*$")
 
 
 def _escape_prom_label(value: str) -> str:
@@ -30,6 +32,9 @@ class PrometheusMetricsRegistry:
     def __init__(self, service_name: str) -> None:
         self.service_name = service_name
         self._safe_service_name = _escape_prom_label(service_name)
+        self._safe_help_service = (
+            service_name.replace("\\", "\\\\").replace("\r", " ").replace("\n", " ")
+        )
         self._lock = threading.Lock()
         self._requests_by_status: dict[tuple[str, str, int], int] = defaultdict(int)
         self._duration_sum = 0.0
@@ -71,7 +76,7 @@ class PrometheusMetricsRegistry:
         """Format counters and histogram buckets in Prometheus text exposition 0.0.4."""
         safe_service = self._safe_service_name
         lines = [
-            f"# HELP http_requests_total Total HTTP requests handled by {self.service_name}",
+            f"# HELP http_requests_total Total HTTP requests handled by {self._safe_help_service}",
             "# TYPE http_requests_total counter",
         ]
         with self._lock:
@@ -115,6 +120,8 @@ class PrometheusMetricsRegistry:
             )
         if extra_gauges:
             for key, val in sorted(extra_gauges.items()):
+                if not _PROM_METRIC_NAME_RE.match(key):
+                    raise ValueError(f"Invalid Prometheus metric name: {key!r}")
                 lines.append(f"# TYPE {key} gauge")
                 lines.append(f'{key}{{service="{safe_service}"}} {val}')
         return "\n".join(lines) + "\n"
@@ -180,12 +187,30 @@ class SecurityAndMetricsMiddleware(BaseHTTPMiddleware):
                     content={"detail": "Unauthorized: invalid or missing Bearer token"},
                 )
 
+            if self.rate_limit_rpm <= 0:
+                self.registry.inc_rate_limited()
+                return JSONResponse(
+                    status_code=429,
+                    headers={"Retry-After": "60", "X-RateLimit-Remaining": "0"},
+                    content={"detail": "Rate limit exceeded"},
+                )
+
             client_key = request.client.host if request.client else "local"
             now = time.monotonic()
             with self._rl_lock:
-                if len(self._hits) > _MAX_TRACKED_CLIENTS:
+                if len(self._hits) >= _MAX_TRACKED_CLIENTS:
                     self._prune_stale_clients(now)
-                q = self._hits[client_key]
+                q = self._hits.get(client_key)
+                if q is None:
+                    if len(self._hits) >= _MAX_TRACKED_CLIENTS:
+                        self.registry.inc_rate_limited()
+                        return JSONResponse(
+                            status_code=429,
+                            headers={"Retry-After": "60", "X-RateLimit-Remaining": "0"},
+                            content={"detail": "Rate limit exceeded"},
+                        )
+                    q = deque()
+                    self._hits[client_key] = q
                 while q and now - q[0] >= 60.0:
                     q.popleft()
                 if len(q) >= self.rate_limit_rpm:

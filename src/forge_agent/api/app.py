@@ -12,13 +12,13 @@ from collections import OrderedDict, deque
 from collections.abc import AsyncIterator
 from dataclasses import asdict
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
 from sse_starlette.sse import EventSourceResponse
 
 from forge_agent.agents.orchestrator import materialize_task_workspace, run_workspace_task
@@ -123,12 +123,25 @@ class AblationRunRequest(BaseModel):
     concurrency: int = Field(default=3, ge=1, le=8)
 
 
+_RagStrategy = Literal[
+    "bm25",
+    "dense",
+    "hybrid_rrf",
+    "hybrid_rrf_rerank",
+    "graph_hybrid_rrf",
+    "colbert_maxsim",
+    "neural_colbert_maxsim",
+    "neural_bge_crossencoder",
+    "contextual_hyde_crossencoder",
+]
+
+
 class RagQueryPayload(BaseModel):
     """Optional knowledge query forwarded to rag-bench when RAG_BENCH_URL is set."""
 
-    query: str = Field(..., min_length=2)
+    query: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2)]
     top_k: int = Field(default=5, ge=1, le=12)
-    strategy: str = "hybrid_rrf_rerank"
+    strategy: _RagStrategy = "hybrid_rrf_rerank"
     use_cache: bool = True
 
 
@@ -328,8 +341,6 @@ def create_app(
                         }
                     )
             finally:
-                active_runs.discard(run_id)
-                active_brokers.pop(run_id, None)
                 if not saw_terminal:
                     _emit(
                         {
@@ -338,6 +349,9 @@ def create_app(
                             "message": "Run terminated before completion.",
                         }
                     )
+                active_runs.discard(run_id)
+                active_brokers.pop(run_id, None)
+                run_queues.pop(run_id, None)
                 if tmp_dir is not None:
                     shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -369,7 +383,7 @@ def create_app(
         is_active = run_id in active_runs
 
         if not in_history and not is_active:
-            stored_run = store.get_run(run_id)
+            stored_run = await asyncio.to_thread(store.get_run, run_id)
             if stored_run is None:
                 raise HTTPException(status_code=404, detail="Run not found")
 

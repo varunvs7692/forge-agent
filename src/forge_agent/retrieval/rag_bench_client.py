@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from urllib.parse import urlparse
 
 import httpx
@@ -27,10 +28,17 @@ def _normalize_base_url(raw_url: str) -> str:
     if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
         raise ValueError(f"Invalid RAG_BENCH_URL (contains whitespace/control chars): {raw_url!r}")
     parsed = urlparse(cleaned)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.query
+        or parsed.fragment
+    ):
         raise ValueError(
-            f"Invalid RAG_BENCH_URL (expected http(s)://host[:port]): {raw_url!r}"
+            f"Invalid RAG_BENCH_URL (expected http(s)://host[:port][/path]): {raw_url!r}"
         )
+    # Force port parsing now so malformed ports like http://host:abc fail fast.
+    _ = parsed.port
     return cleaned
 
 
@@ -44,6 +52,8 @@ class RagBenchClient:
         timeout_sec: float = 5.0,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
+        if not math.isfinite(timeout_sec) or timeout_sec <= 0:
+            raise ValueError(f"timeout_sec must be positive and finite, got {timeout_sec!r}")
         self.base_url = _normalize_base_url(base_url)
         self.api_key = api_key.strip() if api_key and api_key.strip() else None
         self.timeout_sec = timeout_sec
@@ -113,7 +123,10 @@ class RagBenchClient:
                 continue
             heading = str(item.get("heading_path", "")).strip()
             raw_score = item.get("score", 0.0)
-            score = float(raw_score) if isinstance(raw_score, (int, float)) else 0.0
+            if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
+                score = 0.0
+            else:
+                score = float(raw_score) if math.isfinite(raw_score) else 0.0
             hits.append(
                 RagBenchHit(
                     doc_id=doc_id,
