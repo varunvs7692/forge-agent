@@ -146,34 +146,68 @@ def _count_diff_lines_changed(diff: str) -> int:
     )
 
 
+def _collect_suspicious_aliases(
+    tree: ast.AST,
+) -> tuple[set[str], set[str], set[str], set[str], set[str]]:
+    """Collect module and function aliases for os, subprocess, and builtins exec helpers."""
+    os_mods = {"os"}
+    sub_mods = {"subprocess"}
+    os_sys_fns: set[str] = set()
+    sub_fns: set[str] = set()
+    exec_fns = {"eval", "exec"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                bound = alias.asname or alias.name
+                if alias.name == "os":
+                    os_mods.add(bound)
+                elif alias.name == "subprocess":
+                    sub_mods.add(bound)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            for alias in node.names:
+                bound = alias.asname or alias.name
+                if node.module == "os" and alias.name == "system":
+                    os_sys_fns.add(bound)
+                elif node.module == "subprocess" and alias.name in {
+                    "run",
+                    "Popen",
+                    "call",
+                    "check_call",
+                    "check_output",
+                }:
+                    sub_fns.add(bound)
+                elif node.module == "builtins" and alias.name in {"eval", "exec"}:
+                    exec_fns.add(bound)
+    return os_mods, sub_mods, os_sys_fns, sub_fns, exec_fns
+
+
+def _has_shell_true_kw(node: ast.Call) -> bool:
+    return any(
+        kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+        for kw in node.keywords
+    )
+
+
 def _python_ast_suspicious_patterns(tree: ast.AST) -> set[str]:
-    """Detect code-execution suspicious calls via AST, ignoring docstrings/comments/strings."""
+    """Detect code-execution suspicious calls via AST, resolving import aliases."""
+    os_mods, sub_mods, os_sys_fns, sub_fns, exec_fns = _collect_suspicious_aliases(tree)
     found: set[str] = set()
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
         func = node.func
-        if isinstance(func, ast.Name) and func.id in {"eval", "exec"}:
-            found.add("dynamic_exec")
-        elif (
-            isinstance(func, ast.Attribute)
-            and isinstance(func.value, ast.Name)
-            and func.value.id == "os"
-            and func.attr == "system"
-        ):
-            found.add("os_system")
-        elif (
-            isinstance(func, ast.Attribute)
-            and isinstance(func.value, ast.Name)
-            and func.value.id == "subprocess"
-            and any(
-                kw.arg == "shell"
-                and isinstance(kw.value, ast.Constant)
-                and kw.value.value is True
-                for kw in node.keywords
-            )
-        ):
-            found.add("shell_injection_risk")
+        if isinstance(func, ast.Name):
+            if func.id in exec_fns:
+                found.add("dynamic_exec")
+            elif func.id in os_sys_fns:
+                found.add("os_system")
+            elif func.id in sub_fns and _has_shell_true_kw(node):
+                found.add("shell_injection_risk")
+        elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+            if func.value.id in os_mods and func.attr == "system":
+                found.add("os_system")
+            elif func.value.id in sub_mods and _has_shell_true_kw(node):
+                found.add("shell_injection_risk")
     return found
 
 

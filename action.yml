@@ -82,7 +82,10 @@ runs:
         forge audit "${ARGS[@]}" > "${RUNNER_TEMP}/forge_audit.json"
 
         python - <<'PY'
-        import json, os, pathlib, re
+        import json, os, pathlib, re, sys
+
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8")
 
         report = json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "forge_audit.json").read_text(encoding="utf-8"))
         high = int(report.get("high_risk_count", 0))

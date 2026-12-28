@@ -204,3 +204,36 @@ def test_docstring_and_comment_mentions_do_not_trigger_exec_guardrails(tmp_path:
     assert ("pkg/hf_lora.py", "dynamic_exec") not in by_path
     assert ("pkg/broken.py", "dynamic_exec") in by_path
     assert ("pkg/widget.js", "dynamic_exec") in by_path
+
+
+def test_aliased_imports_trigger_exec_guardrails() -> None:
+    aliased_exec = (
+        "from builtins import eval as my_eval\n"
+        "from os import system as run_sys\n"
+        "import subprocess as sp\n"
+        "from subprocess import run as srun\n"
+        "def run_all(cmd: str) -> None:\n"
+        "    my_eval(cmd)\n"
+        "    run_sys(cmd)\n"
+        "    sp.Popen(cmd, shell=True)\n"
+    )
+    assess = inspect_patch_safety("pkg/alias.py", "x = 1\n", aliased_exec)
+    assert {"dynamic_exec", "os_system", "shell_injection_risk"} <= set(assess.risk_reasons)
+
+    aliased_from = (
+        "from subprocess import run as srun\n"
+        "def go(cmd: str) -> None:\n"
+        "    srun(cmd, shell=True)\n"
+    )
+    assert "shell_injection_risk" in set(
+        inspect_patch_safety("pkg/srun.py", "x = 1\n", aliased_from).risk_reasons
+    )
+
+    safe_alias = (
+        "import subprocess as sp\n"
+        "def go(cmd: list[str]) -> None:\n"
+        "    sp.run(cmd, check=True)\n"
+    )
+    assert "shell_injection_risk" not in set(
+        inspect_patch_safety("pkg/safe.py", "x = 1\n", safe_alias).risk_reasons
+    )
