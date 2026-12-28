@@ -200,3 +200,35 @@ def test_action_snippet_escapes_backticks_in_path_and_rule(tmp_path: Path) -> No
     )
     assert "| `WARN` | `` `edge` `` | `` ` `` | wrapped backticks |" in lines
     assert "| `WARN` |  |  | empty cells |" in lines
+
+
+def test_action_snippet_escapes_backslash_pipe_sequences(tmp_path: Path) -> None:
+    payload = {
+        "high_risk_count": 1,
+        "warning_count": 2,
+        "files_scanned": 3,
+        "cross_file_edges": 0,
+        "languages_detected": ["python"],
+        "findings": [
+            {
+                "severity": "high",
+                "path": r"src/a\|b.py",
+                "rule": r"r\\|1",
+                "detail": r"literal \| and \\| and a|b",
+            },
+            {
+                "severity": "warn",
+                "path": r"src\normal.py",
+                "rule": "r\\\n|p",
+                "detail": "ok",
+            },
+        ],
+    }
+    proc, _, _, md = _run_action_snippet(tmp_path, payload, strict="true")
+    assert proc.returncode == 0, proc.stderr
+
+    lines = md.splitlines()
+    assert (
+        r"| `HIGH` | `src/a\\\|b.py` | `r\\\|1` | literal \\\| and \\\| and a\|b |" in lines
+    )
+    assert r"| `WARN` | `src\normal.py` | `r\ \|p` | ok |" in lines

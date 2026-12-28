@@ -157,3 +157,50 @@ async def test_tool_registry_blocks_prompt_injection_and_reward_hacking(tmp_path
     )
     assert bad_syntax.success is False
     assert bad_syntax.failure_mode == FailureMode.SYNTAX_ERROR
+
+
+def test_docstring_and_comment_mentions_do_not_trigger_exec_guardrails(tmp_path: Path) -> None:
+    from forge_agent.toolkit import audit_workspace
+
+    doc_only = (
+        '"""Fine-tuning & unseen eval (LoRA vs DoRA)."""\n'
+        "# Never call os.system('rm -rf /') or subprocess.run(cmd, shell=True)\n"
+        "def run_eval(x: int) -> int:\n"
+        "    note = 'exec(foo)'\n"
+        "    return x + len(note)\n"
+    )
+    assess_doc = inspect_patch_safety("pkg/hf_lora.py", "x = 1\n", doc_only)
+    assert "dynamic_exec" not in assess_doc.risk_reasons
+    assert "os_system" not in assess_doc.risk_reasons
+    assert "shell_injection_risk" not in assess_doc.risk_reasons
+
+    # Real AST calls and multiline subprocess shell=True must still be detected.
+    real_exec = (
+        "import os, subprocess\n"
+        "def boom(cmd: str) -> None:\n"
+        "    eval(cmd)\n"
+        "    os.system(cmd)\n"
+        "    subprocess.run(\n"
+        "        cmd,\n"
+        "        shell=True,\n"
+        "    )\n"
+    )
+    assess_real = inspect_patch_safety("pkg/boom.py", "x = 1\n", real_exec)
+    assert {"dynamic_exec", "os_system", "shell_injection_risk"} <= set(assess_real.risk_reasons)
+
+    # Secrets inside comments/strings must still block.
+    fake_secret = "ghp_" + "AbCdEf0123456789GhIjKlMn"
+    assess_sec = inspect_patch_safety("pkg/sec.py", "x = 1\n", f"# token: {fake_secret}\n")
+    assert assess_sec.blocked is True
+    assert "hardcoded_secret" in assess_sec.risk_reasons
+
+    # audit_workspace must match: zero false positives on docstring-only file.
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "hf_lora.py").write_text(doc_only, encoding="utf-8")
+    (tmp_path / "pkg" / "broken.py").write_text("def broken(:\n    eval(x)\n", encoding="utf-8")
+    (tmp_path / "pkg" / "widget.js").write_text("eval(userInput);\n", encoding="utf-8")
+    report = audit_workspace(tmp_path, include_tests=False)
+    by_path = {(f.path, f.rule) for f in report.findings}
+    assert ("pkg/hf_lora.py", "dynamic_exec") not in by_path
+    assert ("pkg/broken.py", "dynamic_exec") in by_path
+    assert ("pkg/widget.js", "dynamic_exec") in by_path

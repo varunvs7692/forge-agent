@@ -247,6 +247,22 @@ class _AppState:
         issue = f"{task.title}\n\n{task.description}"
         return tmp_dir, issue, task.task_id, task.test_command, tmp_dir
 
+    def _finalize_run(
+        self,
+        run_id: str,
+        *,
+        tmp_dir: Path | None = None,
+        message: str = "Run terminated before completion.",
+    ) -> None:
+        history = self.run_history.get(run_id, ())
+        if not any(ev.get("type") in _TERMINAL_EVENT_TYPES for ev in history):
+            self.publish_event(run_id, {"type": "error", "run_id": run_id, "message": message})
+        self.active_runs.discard(run_id)
+        self.active_brokers.pop(run_id, None)
+        self.run_queues.pop(run_id, None)
+        if tmp_dir is not None:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
     async def _execute_run(
         self,
         run_id: str,
@@ -296,19 +312,7 @@ class _AppState:
             if not saw_terminal:
                 _emit({"type": "error", "run_id": run_id, "message": f"Run failed: {exc}"})
         finally:
-            if not saw_terminal:
-                _emit(
-                    {
-                        "type": "error",
-                        "run_id": run_id,
-                        "message": "Run terminated before completion.",
-                    }
-                )
-            self.active_runs.discard(run_id)
-            self.active_brokers.pop(run_id, None)
-            self.run_queues.pop(run_id, None)
-            if tmp_dir is not None:
-                shutil.rmtree(tmp_dir, ignore_errors=True)
+            self._finalize_run(run_id, tmp_dir=tmp_dir)
 
     async def start_run(self, req: StartRunRequest) -> dict[str, str]:
         validated_workspace = (
@@ -340,7 +344,18 @@ class _AppState:
         self.active_brokers[run_id] = broker
         bg = asyncio.create_task(self._execute_run(run_id, req, validated_workspace, broker))
         self.background_tasks.add(bg)
-        bg.add_done_callback(self.background_tasks.discard)
+
+        def _on_bg_done(task: asyncio.Task[Any]) -> None:
+            self.background_tasks.discard(task)
+            if run_id in self.active_runs:
+                msg = (
+                    "Run cancelled before starting."
+                    if task.cancelled()
+                    else "Run terminated before completion."
+                )
+                self._finalize_run(run_id, message=msg)
+
+        bg.add_done_callback(_on_bg_done)
         return {"run_id": run_id, "status": "running"}
 
     def get_run_detail(self, run_id: str) -> dict[str, Any]:

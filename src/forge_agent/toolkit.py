@@ -13,7 +13,10 @@ from forge_agent.retrieval.ast_map import IGNORED_DIRS, iter_repo_files
 from forge_agent.retrieval.hybrid_retriever import HybridCodeRetriever
 from forge_agent.retrieval.treesitter_map import build_polyglot_pagerank_map
 from forge_agent.sandbox.ast_critic import detect_ast_antipatterns, max_function_complexity
-from forge_agent.sandbox.guardrails import SUSPICIOUS_CODE_PATTERNS
+from forge_agent.sandbox.guardrails import (
+    SUSPICIOUS_CODE_PATTERNS,
+    find_suspicious_code_patterns,
+)
 
 _TEXT_CODE_SUFFIXES = {".py", ".js", ".jsx", ".ts", ".tsx"}
 _CRITICAL_PATTERNS = {"shell_injection_risk", "dynamic_exec", "os_system", "hardcoded_secret"}
@@ -109,8 +112,10 @@ def audit_workspace(
         except OSError:
             continue
 
-        for label, pat in SUSPICIOUS_CODE_PATTERNS:
-            if pat.search(text) and label in _CRITICAL_PATTERNS:
+        is_py = path.suffix.lower() == ".py"
+        matched_rules = find_suspicious_code_patterns(text, is_python=is_py)
+        for label, _ in SUSPICIOUS_CODE_PATTERNS:
+            if label in matched_rules and label in _CRITICAL_PATTERNS:
                 findings.append(
                     FileAuditFinding(
                         path=rel_str,
@@ -120,7 +125,7 @@ def audit_workspace(
                     )
                 )
 
-        if path.suffix.lower() == ".py":
+        if is_py:
             for issue in detect_ast_antipatterns(text):
                 findings.append(
                     FileAuditFinding(

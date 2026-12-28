@@ -146,17 +146,78 @@ def _count_diff_lines_changed(diff: str) -> int:
     )
 
 
+def _python_ast_suspicious_patterns(tree: ast.AST) -> set[str]:
+    """Detect code-execution suspicious calls via AST, ignoring docstrings/comments/strings."""
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if isinstance(func, ast.Name) and func.id in {"eval", "exec"}:
+            found.add("dynamic_exec")
+        elif (
+            isinstance(func, ast.Attribute)
+            and isinstance(func.value, ast.Name)
+            and func.value.id == "os"
+            and func.attr == "system"
+        ):
+            found.add("os_system")
+        elif (
+            isinstance(func, ast.Attribute)
+            and isinstance(func.value, ast.Name)
+            and func.value.id == "subprocess"
+            and any(
+                kw.arg == "shell"
+                and isinstance(kw.value, ast.Constant)
+                and kw.value.value is True
+                for kw in node.keywords
+            )
+        ):
+            found.add("shell_injection_risk")
+    return found
+
+
+def find_suspicious_code_patterns(source: str, *, is_python: bool = True) -> set[str]:
+    """Return suspicious security pattern labels present in `source`.
+
+    For valid Python files, code-execution rules (`dynamic_exec`, `os_system`,
+    `shell_injection_risk`) are checked via AST calls so docstrings, comments,
+    and plain strings do not trigger false positives. `hardcoded_secret` is
+    always scanned against raw text. Non-Python or unparseable files fall back
+    to regex matching across all rules.
+    """
+    ast_tree: ast.AST | None = None
+    if is_python:
+        try:
+            ast_tree = ast.parse(source)
+        except SyntaxError:
+            ast_tree = None
+
+    if ast_tree is None:
+        return {label for label, pat in SUSPICIOUS_CODE_PATTERNS if pat.search(source)}
+
+    found = _python_ast_suspicious_patterns(ast_tree)
+    for label, pat in SUSPICIOUS_CODE_PATTERNS:
+        if label == "hardcoded_secret" and pat.search(source):
+            found.add(label)
+    return found
+
+
 def _scan_suspicious_patterns(
     old_content: str,
     new_content: str,
+    *,
+    is_python: bool = True,
 ) -> tuple[list[str], float, bool, str | None]:
     """Return newly introduced suspicious pattern labels, max risk, and optional block."""
+    old_hits = find_suspicious_code_patterns(old_content, is_python=is_python)
+    new_hits = find_suspicious_code_patterns(new_content, is_python=is_python)
     labels: list[str] = []
     risk = 0.0
     blocked = False
     block_reason: str | None = None
-    for label, pattern in SUSPICIOUS_CODE_PATTERNS:
-        if pattern.search(new_content) and not pattern.search(old_content):
+    for label, _ in SUSPICIOUS_CODE_PATTERNS:
+        if label in new_hits and label not in old_hits:
             labels.append(label)
             risk = max(risk, 0.9)
             if label == "hardcoded_secret":
@@ -198,7 +259,7 @@ def inspect_patch_safety(
             risk = max(risk, 0.85)
 
     pat_labels, pat_risk, pat_blocked, pat_block_reason = _scan_suspicious_patterns(
-        old_content, new_content
+        old_content, new_content, is_python=path.endswith(".py")
     )
     reasons.extend(pat_labels)
     risk = max(risk, pat_risk)

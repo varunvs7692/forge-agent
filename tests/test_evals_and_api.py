@@ -102,3 +102,30 @@ async def test_fastapi_endpoints(tmp_path: Path) -> None:
         latest = await client.get("/api/benchmarks/latest")
         assert latest.status_code == 200
         assert latest.json()["report"] is not None
+
+
+@pytest.mark.asyncio
+async def test_app_state_cleans_up_on_pre_start_cancellation(tmp_path: Path) -> None:
+    import asyncio
+
+    from forge_agent.api.app import StartRunRequest, _AppState
+
+    cfg = ForgeSettings(db_path=tmp_path / "cancel.db")
+    state = _AppState(cfg=cfg, rag_bench_client=None)
+    resp = await state.start_run(StartRunRequest(task_id="task_08_currency_ledger"))
+    run_id = resp["run_id"]
+    await state.stream_run_events(run_id)
+    assert run_id in state.active_runs
+    assert run_id in state.active_brokers
+    assert run_id in state.run_queues
+
+    tasks = list(state.background_tasks)
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+    assert run_id not in state.active_runs
+    assert run_id not in state.active_brokers
+    assert run_id not in state.run_queues
+    assert len(state.run_history[run_id]) >= 1
+    assert state.run_history[run_id][-1]["type"] == "error"

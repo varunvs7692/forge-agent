@@ -82,7 +82,7 @@ runs:
         forge audit "${ARGS[@]}" > "${RUNNER_TEMP}/forge_audit.json"
 
         python - <<'PY'
-        import json, os, pathlib
+        import json, os, pathlib, re
 
         report = json.loads(pathlib.Path(os.environ["RUNNER_TEMP"], "forge_audit.json").read_text(encoding="utf-8"))
         high = int(report.get("high_risk_count", 0))
@@ -108,7 +108,12 @@ runs:
             f"- **High-risk findings:** `{high}` | **Warnings:** `{warn}`",
         ]
         def _clean_cell(val: object) -> str:
-            return str(val).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+            cleaned = str(val).replace("\r", " ").replace("\n", " ")
+            return re.sub(
+                r"(\\*)\|",
+                lambda m: m.group(1) + (r"\\|" if len(m.group(1)) % 2 else r"\|"),
+                cleaned,
+            )
 
         def _md_code_span(val: object) -> str:
             text = _clean_cell(val)
