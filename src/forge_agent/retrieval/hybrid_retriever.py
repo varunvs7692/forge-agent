@@ -186,6 +186,133 @@ class HybridCodeRetriever:
             scores.append(float(hits))
         return scores
 
+    def _compute_ast_bonus(
+        self, doc_path: str, query_token_set: set[str]
+    ) -> tuple[float, list[str]]:
+        matched_syms: list[str] = []
+        ast_bonus = 0.0
+        fs = self.repo_map.files.get(doc_path)
+        if fs is not None:
+            for sym in fs.symbols:
+                if set(tokenize_code(sym.name)) & query_token_set:
+                    matched_syms.append(sym.name)
+            in_degree = len(self.repo_map.reverse_deps.get(doc_path, []))
+            ast_bonus = min(0.0006, 0.00018 * len(matched_syms) + 0.00004 * in_degree)
+        elif doc_path in self.polyglot_map.symbols_by_file:
+            for ps in self.polyglot_map.symbols_by_file[doc_path]:
+                if set(tokenize_code(ps.name)) & query_token_set:
+                    matched_syms.append(ps.name)
+            pr = self.polyglot_map.pagerank_scores.get(doc_path, 0.0)
+            ast_bonus = min(0.0006, 0.00018 * len(matched_syms) + 0.001 * pr)
+
+        if Path(doc_path).name.startswith("test_"):
+            ast_bonus -= 0.0005
+        return ast_bonus, matched_syms
+
+    def _score_hybrid_candidates(
+        self,
+        candidate_indices: list[int],
+        bm25: list[float],
+        dense: list[float],
+        query_tokens: list[str],
+    ) -> list[tuple[float, int, float, list[str]]]:
+        bm25_order = sorted(candidate_indices, key=lambda i: (-bm25[i], self.docs[i].path))
+        dense_order = sorted(candidate_indices, key=lambda i: (-dense[i], self.docs[i].path))
+        bm25_rank = {doc_idx: rank + 1 for rank, doc_idx in enumerate(bm25_order)}
+        dense_rank = {doc_idx: rank + 1 for rank, doc_idx in enumerate(dense_order)}
+
+        rrf_k = 60.0
+        query_token_set = set(query_tokens)
+        scored: list[tuple[float, int, float, list[str]]] = []
+        for idx in candidate_indices:
+            doc = self.docs[idx]
+            rrf = (1.0 / (rrf_k + bm25_rank[idx])) + (1.0 / (rrf_k + dense_rank[idx]))
+            ast_bonus, matched_syms = self._compute_ast_bonus(doc.path, query_token_set)
+            scored.append((rrf + ast_bonus, idx, ast_bonus, matched_syms))
+        scored.sort(key=lambda item: (-item[0], self.docs[item[1]].path))
+        return scored
+
+    def _neural_rerank(
+        self,
+        query: str,
+        scored: list[tuple[float, int, float, list[str]]],
+        bm25: list[float],
+        top_k: int,
+    ) -> list[RetrievalResult]:
+        import torch
+
+        bi_tok, bi_mod, ce_tok, ce_mod = _load_code_neural_models()
+        pool = scored[: max(top_k * 2, 6)]
+        texts = [f"{self.docs[i].path}\n{self.docs[i].content[:500]}" for _, i, _, _ in pool]
+        with torch.inference_mode():
+            q_enc = bi_tok([query], return_tensors="pt", truncation=True, max_length=256)
+            d_enc = bi_tok(
+                texts, return_tensors="pt", padding=True, truncation=True, max_length=256
+            )
+            q_emb = torch.nn.functional.normalize(
+                bi_mod(**q_enc).last_hidden_state[:, 0], dim=-1
+            )
+            d_emb = torch.nn.functional.normalize(
+                bi_mod(**d_enc).last_hidden_state[:, 0], dim=-1
+            )
+            bi_sims = (d_emb @ q_emb.T).squeeze(-1).tolist()
+
+            ce_inp = ce_tok(
+                [query] * len(texts),
+                texts,
+                return_tensors="pt",
+                padding=True,
+                truncation=True,
+                max_length=256,
+            )
+            ce_logits = ce_mod(**ce_inp).logits.squeeze(-1).tolist()
+            if isinstance(ce_logits, float):
+                ce_logits = [ce_logits]
+            if isinstance(bi_sims, float):
+                bi_sims = [bi_sims]
+
+        reranked = [
+            (
+                rrf_sc + 0.015 * float(ce_logits[k_idx]) + 0.01 * float(bi_sims[k_idx]),
+                doc_i,
+                ast_b,
+                syms,
+                float(bi_sims[k_idx]),
+            )
+            for k_idx, (rrf_sc, doc_i, ast_b, syms) in enumerate(pool)
+        ]
+        reranked.sort(key=lambda item: (-item[0], self.docs[item[1]].path))
+        return [
+            RetrievalResult(
+                path=self.docs[idx].path,
+                score=round(tot, 5),
+                bm25_score=round(bm25[idx], 4),
+                dense_score=round(bge_s, 4),
+                ast_bonus=round(ast_b, 5),
+                matched_symbols=syms[:8],
+                content=self.docs[idx].content,
+            )
+            for tot, idx, ast_b, syms, bge_s in reranked[:top_k]
+        ]
+
+    def _rank_single_signal(
+        self,
+        candidate_indices: list[int],
+        scores: list[float],
+        top_k: int,
+        include_bm25: bool = False,
+    ) -> list[RetrievalResult]:
+        ranked = sorted(candidate_indices, key=lambda i: (-scores[i], self.docs[i].path))
+        return [
+            RetrievalResult(
+                path=self.docs[i].path,
+                score=round(scores[i], 4),
+                bm25_score=round(scores[i], 4) if include_bm25 else 0.0,
+                content=self.docs[i].content,
+            )
+            for i in ranked[:top_k]
+        ]
+
     def search(
         self,
         query: str,
@@ -202,126 +329,20 @@ class HybridCodeRetriever:
             i
             for i, doc in enumerate(self.docs)
             if include_tests or not Path(doc.path).name.startswith("test_")
-        ]
-        if not candidate_indices:
-            candidate_indices = list(range(len(self.docs)))
+        ] or list(range(len(self.docs)))
 
         if mode == RetrievalMode.GREP:
             grep = self._grep_scores(query, query_tokens)
-            ranked = sorted(candidate_indices, key=lambda i: (-grep[i], self.docs[i].path))
-            return [
-                RetrievalResult(
-                    path=self.docs[i].path,
-                    score=round(grep[i], 4),
-                    content=self.docs[i].content,
-                )
-                for i in ranked[:top_k]
-            ]
+            return self._rank_single_signal(candidate_indices, grep, top_k)
 
         bm25 = self._bm25_scores(query_tokens)
         if mode == RetrievalMode.BM25:
-            ranked = sorted(candidate_indices, key=lambda i: (-bm25[i], self.docs[i].path))
-            return [
-                RetrievalResult(
-                    path=self.docs[i].path,
-                    score=round(bm25[i], 4),
-                    bm25_score=round(bm25[i], 4),
-                    content=self.docs[i].content,
-                )
-                for i in ranked[:top_k]
-            ]
+            return self._rank_single_signal(candidate_indices, bm25, top_k, include_bm25=True)
 
-        # Hybrid RRF + AST dependency centrality + symbol match boost
         dense = self._dense_scores(query_tokens)
-        bm25_order = sorted(candidate_indices, key=lambda i: (-bm25[i], self.docs[i].path))
-        dense_order = sorted(candidate_indices, key=lambda i: (-dense[i], self.docs[i].path))
-
-        bm25_rank = {doc_idx: rank + 1 for rank, doc_idx in enumerate(bm25_order)}
-        dense_rank = {doc_idx: rank + 1 for rank, doc_idx in enumerate(dense_order)}
-
-        rrf_k = 60.0
-        query_token_set = set(query_tokens)
-        scored: list[tuple[float, int, float, list[str]]] = []
-
-        for idx in candidate_indices:
-            doc = self.docs[idx]
-            rrf = (1.0 / (rrf_k + bm25_rank[idx])) + (1.0 / (rrf_k + dense_rank[idx]))
-
-            matched_syms: list[str] = []
-            ast_bonus = 0.0
-            fs = self.repo_map.files.get(doc.path)
-            if fs is not None:
-                for sym in fs.symbols:
-                    sym_tokens = set(tokenize_code(sym.name))
-                    if sym_tokens & query_token_set:
-                        matched_syms.append(sym.name)
-                in_degree = len(self.repo_map.reverse_deps.get(doc.path, []))
-                ast_bonus = min(0.0006, 0.00018 * len(matched_syms) + 0.00004 * in_degree)
-            elif doc.path in self.polyglot_map.symbols_by_file:
-                for ps in self.polyglot_map.symbols_by_file[doc.path]:
-                    if set(tokenize_code(ps.name)) & query_token_set:
-                        matched_syms.append(ps.name)
-                pr = self.polyglot_map.pagerank_scores.get(doc.path, 0.0)
-                ast_bonus = min(0.0006, 0.00018 * len(matched_syms) + 0.001 * pr)
-
-            # Prefer implementation files slightly over test files when diagnosing source bugs
-            if Path(doc.path).name.startswith("test_"):
-                ast_bonus -= 0.0005
-
-            total = rrf + ast_bonus
-            scored.append((total, idx, ast_bonus, matched_syms))
-
-        scored.sort(key=lambda item: (-item[0], self.docs[item[1]].path))
+        scored = self._score_hybrid_candidates(candidate_indices, bm25, dense, query_tokens)
         if mode == RetrievalMode.NEURAL_RERANK and scored:
-            import torch
-
-            bi_tok, bi_mod, ce_tok, ce_mod = _load_code_neural_models()
-            pool = scored[: max(top_k * 2, 6)]
-            texts = [f"{self.docs[i].path}\n{self.docs[i].content[:500]}" for _, i, _, _ in pool]
-            with torch.inference_mode():
-                q_enc = bi_tok([query], return_tensors="pt", truncation=True, max_length=256)
-                d_enc = bi_tok(
-                    texts, return_tensors="pt", padding=True, truncation=True, max_length=256
-                )
-                q_emb = torch.nn.functional.normalize(
-                    bi_mod(**q_enc).last_hidden_state[:, 0], dim=-1
-                )
-                d_emb = torch.nn.functional.normalize(
-                    bi_mod(**d_enc).last_hidden_state[:, 0], dim=-1
-                )
-                bi_sims = (d_emb @ q_emb.T).squeeze(-1).tolist()
-
-                ce_inp = ce_tok(
-                    [query] * len(texts),
-                    texts,
-                    return_tensors="pt",
-                    padding=True,
-                    truncation=True,
-                    max_length=256,
-                )
-                ce_logits = ce_mod(**ce_inp).logits.squeeze(-1).tolist()
-                if isinstance(ce_logits, float):
-                    ce_logits = [ce_logits]
-                if isinstance(bi_sims, float):
-                    bi_sims = [bi_sims]
-
-            reranked = []
-            for k_idx, (rrf_sc, doc_i, ast_b, syms) in enumerate(pool):
-                neural_sc = 0.015 * float(ce_logits[k_idx]) + 0.01 * float(bi_sims[k_idx])
-                reranked.append((rrf_sc + neural_sc, doc_i, ast_b, syms, float(bi_sims[k_idx])))
-            reranked.sort(key=lambda item: (-item[0], self.docs[item[1]].path))
-            return [
-                RetrievalResult(
-                    path=self.docs[idx].path,
-                    score=round(tot, 5),
-                    bm25_score=round(bm25[idx], 4),
-                    dense_score=round(bge_s, 4),
-                    ast_bonus=round(ast_b, 5),
-                    matched_symbols=syms[:8],
-                    content=self.docs[idx].content,
-                )
-                for tot, idx, ast_b, syms, bge_s in reranked[:top_k]
-            ]
+            return self._neural_rerank(query, scored, bm25, top_k)
 
         return [
             RetrievalResult(

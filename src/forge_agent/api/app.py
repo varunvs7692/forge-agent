@@ -145,94 +145,70 @@ class RagQueryPayload(BaseModel):
     use_cache: bool = True
 
 
-def create_app(
-    settings: ForgeSettings | None = None,
-    rag_bench_client: RagBenchClient | None = None,
-) -> FastAPI:
-    """Construct and configure the Forge Agent FastAPI application."""
-    cfg = settings or get_settings()
-    store = TelemetryStore(cfg.db_path)
-    workspace_root = (cfg.allowed_workspace_root or Path.cwd()).resolve()
-    builtin_tasks = {t.task_id: t for t in get_builtin_tasks()}
-    active_rag_bench = (
-        rag_bench_client if rag_bench_client is not None else RagBenchClient.from_settings(cfg)
-    )
+class _AppState:
+    """Mutable runtime state and route handlers backing a FastAPI app instance."""
 
-    run_queues: dict[str, list[asyncio.Queue[dict[str, Any]]]] = {}
-    run_history: OrderedDict[str, deque[dict[str, Any]]] = OrderedDict()
-    active_runs: set[str] = set()
-    background_tasks: set[asyncio.Task[Any]] = set()
-    active_brokers: dict[str, ApprovalBroker] = {}
+    def __init__(
+        self,
+        cfg: ForgeSettings,
+        rag_bench_client: RagBenchClient | None,
+    ) -> None:
+        self.cfg = cfg
+        self.store = TelemetryStore(cfg.db_path)
+        self.workspace_root = (cfg.allowed_workspace_root or Path.cwd()).resolve()
+        self.builtin_tasks = {t.task_id: t for t in get_builtin_tasks()}
+        self.active_rag_bench = (
+            rag_bench_client if rag_bench_client is not None else RagBenchClient.from_settings(cfg)
+        )
+        self.run_queues: dict[str, list[asyncio.Queue[dict[str, Any]]]] = {}
+        self.run_history: OrderedDict[str, deque[dict[str, Any]]] = OrderedDict()
+        self.active_runs: set[str] = set()
+        self.background_tasks: set[asyncio.Task[Any]] = set()
+        self.active_brokers: dict[str, ApprovalBroker] = {}
 
-    app = FastAPI(
-        title="Forge Agent",
-        version="0.3.0",
-        description=(
-            "Multi-agent coding pipeline with OTel, Prometheus, Auth/RateLimit, and HITL gates."
-        ),
-    )
-    metrics_registry = PrometheusMetricsRegistry("forge-agent")
-    app.add_middleware(
-        SecurityAndMetricsMiddleware,
-        registry=metrics_registry,
-        api_key=cfg.api_key,
-        rate_limit_rpm=cfg.rate_limit_rpm,
-    )
-    allow_creds = "*" not in cfg.cors_origins
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=cfg.cors_origins,
-        allow_credentials=allow_creds,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
-
-    def _ensure_run_history(run_id: str) -> deque[dict[str, Any]]:
-        if run_id in run_history:
-            run_history.move_to_end(run_id)
-            return run_history[run_id]
+    def ensure_run_history(self, run_id: str) -> deque[dict[str, Any]]:
+        if run_id in self.run_history:
+            self.run_history.move_to_end(run_id)
+            return self.run_history[run_id]
         bucket: deque[dict[str, Any]] = deque(maxlen=_MAX_EVENTS_PER_RUN)
-        run_history[run_id] = bucket
-        while len(run_history) > _MAX_RUN_HISTORY:
+        self.run_history[run_id] = bucket
+        while len(self.run_history) > _MAX_RUN_HISTORY:
             evict_key = next(
-                (k for k in run_history if k not in active_runs and k != run_id),
+                (k for k in self.run_history if k not in self.active_runs and k != run_id),
                 None,
             )
             if evict_key is None:
-                evict_key = next(iter(run_history))
+                evict_key = next(iter(self.run_history))
                 if evict_key == run_id:
                     break
-            run_history.pop(evict_key, None)
+            self.run_history.pop(evict_key, None)
         return bucket
 
-    def _publish_event(run_id: str, event: dict[str, Any]) -> None:
-        history = _ensure_run_history(run_id)
+    def publish_event(self, run_id: str, event: dict[str, Any]) -> None:
+        history = self.ensure_run_history(run_id)
         history.append(event)
-        for q in list(run_queues.get(run_id, ())):
+        for q in list(self.run_queues.get(run_id, ())):
             if q.full():
                 with contextlib.suppress(asyncio.QueueEmpty):
                     q.get_nowait()
             with contextlib.suppress(asyncio.QueueFull):
                 q.put_nowait(event)
 
-    @app.get("/", response_class=HTMLResponse)
-    async def dashboard() -> HTMLResponse:
+    def dashboard(self) -> HTMLResponse:
         if not STATIC_INDEX.exists():
             return HTMLResponse("<h1>Forge Agent API</h1>", status_code=200)
         return HTMLResponse(STATIC_INDEX.read_text(encoding="utf-8"))
 
-    @app.get("/health")
-    async def health() -> dict[str, str]:
+    def health(self) -> dict[str, str]:
         return {
             "status": "ok",
-            "provider": cfg.provider,
-            "model": cfg.model,
-            "sandbox": cfg.sandbox_backend,
-            "rag_bench": "enabled" if active_rag_bench is not None else "disabled",
+            "provider": self.cfg.provider,
+            "model": self.cfg.model,
+            "sandbox": self.cfg.sandbox_backend,
+            "rag_bench": "enabled" if self.active_rag_bench is not None else "disabled",
         }
 
-    @app.get("/api/tasks")
-    async def list_tasks() -> list[dict[str, str]]:
+    def list_tasks(self) -> list[dict[str, str]]:
         return [
             {
                 "task_id": t.task_id,
@@ -241,22 +217,111 @@ def create_app(
                 "category": t.category,
                 "description": t.description,
             }
-            for t in builtin_tasks.values()
+            for t in self.builtin_tasks.values()
         ]
 
-    @app.post("/api/runs")
-    async def start_run(req: StartRunRequest) -> dict[str, str]:
+    def _prepare_run_target(
+        self,
+        run_id: str,
+        req: StartRunRequest,
+        validated_workspace: Path | None,
+    ) -> tuple[Path, str, str, str, Path | None] | None:
+        if validated_workspace is not None:
+            issue = req.issue_description or "Diagnose and fix failing tests."
+            return (
+                validated_workspace,
+                issue,
+                f"workspace:{validated_workspace.name}",
+                req.test_command,
+                None,
+            )
+        task = self.builtin_tasks.get(req.task_id or "")
+        if task is None:
+            self.publish_event(
+                run_id,
+                {"type": "error", "run_id": run_id, "message": f"Unknown task_id: {req.task_id}"},
+            )
+            return None
+        tmp_dir = Path(tempfile.mkdtemp(prefix=f"forge_api_{run_id}_"))
+        materialize_task_workspace(task, tmp_dir)
+        issue = f"{task.title}\n\n{task.description}"
+        return tmp_dir, issue, task.task_id, task.test_command, tmp_dir
+
+    async def _execute_run(
+        self,
+        run_id: str,
+        req: StartRunRequest,
+        validated_workspace: Path | None,
+        broker: ApprovalBroker,
+    ) -> None:
+        tmp_dir: Path | None = None
+        saw_terminal = False
+
+        def _emit(ev: dict[str, Any]) -> None:
+            nonlocal saw_terminal
+            if ev.get("type") in _TERMINAL_EVENT_TYPES:
+                saw_terminal = True
+            self.publish_event(run_id, ev)
+
+        try:
+            target = self._prepare_run_target(run_id, req, validated_workspace)
+            if target is None:
+                saw_terminal = True
+                return
+            workspace, issue, task_id, test_cmd, tmp_dir = target
+            metrics, _spans = await run_workspace_task(
+                workspace=workspace,
+                issue_description=issue,
+                task_id=task_id,
+                test_command=test_cmd,
+                mode=req.mode,
+                retrieval_mode=req.retrieval_mode,
+                store=self.store,
+                approval_broker=broker,
+                settings=self.cfg,
+                run_id=run_id,
+                event_sink=_emit,
+                rag_bench_client=self.active_rag_bench,
+            )
+            if not saw_terminal:
+                _emit(
+                    {
+                        "type": "error",
+                        "run_id": run_id,
+                        "failure_mode": metrics.failure_mode.value,
+                        "message": metrics.error or "Run ended without completion event.",
+                    }
+                )
+        except Exception as exc:
+            if not saw_terminal:
+                _emit({"type": "error", "run_id": run_id, "message": f"Run failed: {exc}"})
+        finally:
+            if not saw_terminal:
+                _emit(
+                    {
+                        "type": "error",
+                        "run_id": run_id,
+                        "message": "Run terminated before completion.",
+                    }
+                )
+            self.active_runs.discard(run_id)
+            self.active_brokers.pop(run_id, None)
+            self.run_queues.pop(run_id, None)
+            if tmp_dir is not None:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    async def start_run(self, req: StartRunRequest) -> dict[str, str]:
         validated_workspace = (
-            _resolve_confined_dir(req.workspace_path, workspace_root)
+            _resolve_confined_dir(req.workspace_path, self.workspace_root)
             if req.workspace_path
             else None
         )
         run_id = f"run_{uuid.uuid4().hex[:10]}"
-        active_runs.add(run_id)
-        _ensure_run_history(run_id)
+        self.active_runs.add(run_id)
+        self.ensure_run_history(run_id)
 
         async def _on_hitl(apr: ApprovalRequest) -> None:
-            _publish_event(
+            self.publish_event(
                 run_id,
                 {
                     "type": "approval_required",
@@ -272,204 +337,99 @@ def create_app(
             ),
             on_request=_on_hitl,
         )
-        active_brokers[run_id] = broker
-
-        async def _execute() -> None:
-            tmp_dir: Path | None = None
-            saw_terminal = False
-
-            def _emit(ev: dict[str, Any]) -> None:
-                nonlocal saw_terminal
-                if ev.get("type") in _TERMINAL_EVENT_TYPES:
-                    saw_terminal = True
-                _publish_event(run_id, ev)
-
-            try:
-                if validated_workspace is not None:
-                    workspace = validated_workspace
-                    issue = req.issue_description or "Diagnose and fix failing tests."
-                    task_id = f"workspace:{workspace.name}"
-                    test_cmd = req.test_command
-                else:
-                    task = builtin_tasks.get(req.task_id or "")
-                    if task is None:
-                        _emit(
-                            {
-                                "type": "error",
-                                "run_id": run_id,
-                                "message": f"Unknown task_id: {req.task_id}",
-                            }
-                        )
-                        return
-                    tmp_dir = Path(tempfile.mkdtemp(prefix=f"forge_api_{run_id}_"))
-                    materialize_task_workspace(task, tmp_dir)
-                    workspace = tmp_dir
-                    issue = f"{task.title}\n\n{task.description}"
-                    task_id = task.task_id
-                    test_cmd = task.test_command
-
-                metrics, _spans = await run_workspace_task(
-                    workspace=workspace,
-                    issue_description=issue,
-                    task_id=task_id,
-                    test_command=test_cmd,
-                    mode=req.mode,
-                    retrieval_mode=req.retrieval_mode,
-                    store=store,
-                    approval_broker=broker,
-                    settings=cfg,
-                    run_id=run_id,
-                    event_sink=_emit,
-                    rag_bench_client=active_rag_bench,
-                )
-                if not saw_terminal:
-                    _emit(
-                        {
-                            "type": "error",
-                            "run_id": run_id,
-                            "failure_mode": metrics.failure_mode.value,
-                            "message": metrics.error or "Run ended without completion event.",
-                        }
-                    )
-            except Exception as exc:
-                if not saw_terminal:
-                    _emit(
-                        {
-                            "type": "error",
-                            "run_id": run_id,
-                            "message": f"Run failed: {exc}",
-                        }
-                    )
-            finally:
-                if not saw_terminal:
-                    _emit(
-                        {
-                            "type": "error",
-                            "run_id": run_id,
-                            "message": "Run terminated before completion.",
-                        }
-                    )
-                active_runs.discard(run_id)
-                active_brokers.pop(run_id, None)
-                run_queues.pop(run_id, None)
-                if tmp_dir is not None:
-                    shutil.rmtree(tmp_dir, ignore_errors=True)
-
-        bg = asyncio.create_task(_execute())
-        background_tasks.add(bg)
-        bg.add_done_callback(background_tasks.discard)
+        self.active_brokers[run_id] = broker
+        bg = asyncio.create_task(self._execute_run(run_id, req, validated_workspace, broker))
+        self.background_tasks.add(bg)
+        bg.add_done_callback(self.background_tasks.discard)
         return {"run_id": run_id, "status": "running"}
 
-    @app.get("/api/runs")
-    async def list_runs(
-        limit: Annotated[int, Query(ge=1, le=200)] = 30,
-    ) -> list[RunMetrics]:
-        return store.list_runs(limit=limit)
-
-    @app.get("/api/runs/{run_id}")
-    async def get_run_detail(run_id: str) -> dict[str, Any]:
-        run = store.get_run(run_id)
+    def get_run_detail(self, run_id: str) -> dict[str, Any]:
+        run = self.store.get_run(run_id)
         if run is None:
             raise HTTPException(status_code=404, detail="Run not found")
-        spans = store.get_spans(run_id)
+        spans = self.store.get_spans(run_id)
         return {
             "run": run.model_dump(mode="json"),
             "spans": [s.model_dump(mode="json") for s in spans],
         }
 
-    @app.get("/api/runs/{run_id}/events")
-    async def stream_run_events(run_id: str) -> EventSourceResponse:
-        in_history = run_id in run_history
-        is_active = run_id in active_runs
+    async def _historical_events(
+        self, run_id: str, stored_run: RunMetrics
+    ) -> AsyncIterator[dict[str, str]]:
+        payload = {
+            "type": "run_complete",
+            "run_id": run_id,
+            "resolved": stored_run.resolved,
+            "failure_mode": stored_run.failure_mode.value,
+            "historical": True,
+            "run": stored_run.model_dump(mode="json"),
+        }
+        yield {"event": "run_complete", "data": json.dumps(payload)}
 
+    async def _replay_events(self, snapshot: list[dict[str, Any]]) -> AsyncIterator[dict[str, str]]:
+        for event in snapshot:
+            yield {"event": str(event.get("type", "message")), "data": json.dumps(event)}
+            if event.get("type") in _TERMINAL_EVENT_TYPES:
+                break
+
+    async def _live_events(
+        self,
+        run_id: str,
+        snapshot: list[dict[str, Any]],
+        q: asyncio.Queue[dict[str, Any]],
+    ) -> AsyncIterator[dict[str, str]]:
+        try:
+            for event in snapshot:
+                yield {"event": str(event.get("type", "message")), "data": json.dumps(event)}
+                if event.get("type") in _TERMINAL_EVENT_TYPES:
+                    return
+            while True:
+                event = await q.get()
+                yield {"event": str(event.get("type", "message")), "data": json.dumps(event)}
+                if event.get("type") in _TERMINAL_EVENT_TYPES:
+                    break
+        finally:
+            queues = self.run_queues.get(run_id)
+            if queues is not None:
+                if q in queues:
+                    queues.remove(q)
+                if not queues:
+                    self.run_queues.pop(run_id, None)
+
+    async def stream_run_events(self, run_id: str) -> EventSourceResponse:
+        in_history = run_id in self.run_history
+        is_active = run_id in self.active_runs
         if not in_history and not is_active:
-            stored_run = await asyncio.to_thread(store.get_run, run_id)
+            stored_run = await asyncio.to_thread(self.store.get_run, run_id)
             if stored_run is None:
                 raise HTTPException(status_code=404, detail="Run not found")
+            return EventSourceResponse(self._historical_events(run_id, stored_run))
 
-            async def _historical_gen() -> AsyncIterator[dict[str, str]]:
-                payload = {
-                    "type": "run_complete",
-                    "run_id": run_id,
-                    "resolved": stored_run.resolved,
-                    "failure_mode": stored_run.failure_mode.value,
-                    "historical": True,
-                    "run": stored_run.model_dump(mode="json"),
-                }
-                yield {
-                    "event": "run_complete",
-                    "data": json.dumps(payload),
-                }
+        snapshot = list(self.run_history.get(run_id, ()))
+        if any(ev.get("type") in _TERMINAL_EVENT_TYPES for ev in snapshot) or not is_active:
+            return EventSourceResponse(self._replay_events(snapshot))
 
-            return EventSourceResponse(_historical_gen())
-
-        snapshot = list(run_history.get(run_id, ()))
-        has_terminal = any(ev.get("type") in _TERMINAL_EVENT_TYPES for ev in snapshot)
-        if has_terminal or not is_active:
-
-            async def _replay_gen() -> AsyncIterator[dict[str, str]]:
-                for event in snapshot:
-                    yield {
-                        "event": str(event.get("type", "message")),
-                        "data": json.dumps(event),
-                    }
-                    if event.get("type") in _TERMINAL_EVENT_TYPES:
-                        break
-
-            return EventSourceResponse(_replay_gen())
-
-        existing_queues = run_queues.get(run_id, [])
+        existing_queues = self.run_queues.get(run_id, [])
         if len(existing_queues) >= _MAX_QUEUES_PER_RUN:
             raise HTTPException(
                 status_code=429,
                 detail="Too many concurrent event streams for this run.",
             )
-        if run_id not in run_queues and len(run_queues) >= _MAX_TRACKED_RUN_QUEUES:
-            raise HTTPException(
-                status_code=429,
-                detail="Too many concurrent event streams.",
-            )
+        if run_id not in self.run_queues and len(self.run_queues) >= _MAX_TRACKED_RUN_QUEUES:
+            raise HTTPException(status_code=429, detail="Too many concurrent event streams.")
 
         q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=_MAX_QUEUE_SIZE)
-        run_queues.setdefault(run_id, []).append(q)
+        self.run_queues.setdefault(run_id, []).append(q)
+        return EventSourceResponse(self._live_events(run_id, snapshot, q))
 
-        async def _gen() -> AsyncIterator[dict[str, str]]:
-            try:
-                for event in snapshot:
-                    yield {
-                        "event": str(event.get("type", "message")),
-                        "data": json.dumps(event),
-                    }
-                    if event.get("type") in _TERMINAL_EVENT_TYPES:
-                        return
-                while True:
-                    event = await q.get()
-                    yield {
-                        "event": str(event.get("type", "message")),
-                        "data": json.dumps(event),
-                    }
-                    if event.get("type") in _TERMINAL_EVENT_TYPES:
-                        break
-            finally:
-                queues = run_queues.get(run_id)
-                if queues is not None:
-                    if q in queues:
-                        queues.remove(q)
-                    if not queues:
-                        run_queues.pop(run_id, None)
-
-        return EventSourceResponse(_gen())
-
-    @app.get("/api/approvals")
-    async def list_pending_approvals() -> list[ApprovalRequest]:
+    def list_pending_approvals(self) -> list[ApprovalRequest]:
         pending: list[ApprovalRequest] = []
-        for broker in active_brokers.values():
+        for broker in self.active_brokers.values():
             pending.extend(broker.list_pending())
         return pending
 
-    @app.post("/api/approvals/{request_id}")
-    async def submit_approval(request_id: str, payload: ApprovalDecisionPayload) -> dict[str, Any]:
-        for run_id, broker in active_brokers.items():
+    def submit_approval(self, request_id: str, payload: ApprovalDecisionPayload) -> dict[str, Any]:
+        for run_id, broker in self.active_brokers.items():
             try:
                 decision = broker.submit_decision(
                     request_id=request_id,
@@ -477,7 +437,7 @@ def create_app(
                     reviewer=payload.reviewer,
                     comment=payload.comment,
                 )
-                _publish_event(
+                self.publish_event(
                     run_id,
                     {
                         "type": "approval_decided",
@@ -490,13 +450,12 @@ def create_app(
                 continue
         raise HTTPException(status_code=404, detail="Pending approval request not found")
 
-    @app.post("/api/benchmarks/ablate")
-    async def run_ablation(req: AblationRunRequest) -> dict[str, Any]:
-        tasks = list(builtin_tasks.values())[: req.limit]
+    async def run_ablation(self, req: AblationRunRequest) -> dict[str, Any]:
+        tasks = list(self.builtin_tasks.values())[: req.limit]
         report = await run_ablation_study(
             tasks=tasks,
-            store=store,
-            settings=cfg,
+            store=self.store,
+            settings=self.cfg,
             concurrency=req.concurrency,
         )
         return {
@@ -504,9 +463,8 @@ def create_app(
             "markdown": render_ablation_markdown(report),
         }
 
-    @app.get("/api/benchmarks/latest")
-    async def get_latest_ablation() -> dict[str, Any]:
-        report: AblationReport | None = store.get_latest_ablation_report()
+    def get_latest_ablation(self) -> dict[str, Any]:
+        report: AblationReport | None = self.store.get_latest_ablation_report()
         if report is None:
             return {"report": None, "markdown": ""}
         return {
@@ -514,9 +472,8 @@ def create_app(
             "markdown": render_ablation_markdown(report),
         }
 
-    @app.get("/api/polyglot-map")
-    async def polyglot_map(workspace_path: str = ".") -> dict[str, Any]:
-        confined = _resolve_confined_dir(workspace_path, workspace_root)
+    def polyglot_map(self, workspace_path: str) -> dict[str, Any]:
+        confined = _resolve_confined_dir(workspace_path, self.workspace_root)
         pmap = build_polyglot_pagerank_map(confined)
         top_ranked = sorted(pmap.pagerank_scores.items(), key=lambda kv: -kv[1])[:12]
         return {
@@ -526,10 +483,7 @@ def create_app(
             "top_pagerank": [{"path": p, "score": s} for p, s in top_ranked],
         }
 
-    @app.get("/api/swebench-lite")
-    async def swebench_lite_endpoint(
-        limit: Annotated[int, Query(ge=1, le=15)] = 6,
-    ) -> dict[str, Any]:
+    def swebench_lite(self, limit: int) -> dict[str, Any]:
         tasks = fetch_swebench_lite(limit=limit)
         return {
             "count": len(tasks),
@@ -543,25 +497,21 @@ def create_app(
             ],
         }
 
-    @app.post("/api/swebench-localize")
-    async def swebench_localize_endpoint(
-        limit: Annotated[int, Query(ge=1, le=8)] = 4,
-    ) -> dict[str, Any]:
+    def swebench_localize(self, limit: int) -> dict[str, Any]:
         rows = evaluate_swebench_localization(
             limit=limit,
             modes=(RetrievalMode.BM25, RetrievalMode.HYBRID_RRF, RetrievalMode.NEURAL_RERANK),
         )
         return {"summaries": [asdict(r) for r in rows]}
 
-    @app.post("/api/rag/query")
-    async def rag_query_endpoint(payload: RagQueryPayload) -> dict[str, Any]:
-        if active_rag_bench is None:
+    async def rag_query(self, payload: RagQueryPayload) -> dict[str, Any]:
+        if self.active_rag_bench is None:
             raise HTTPException(
                 status_code=503,
                 detail="Optional RAG_BENCH_URL is not configured.",
             )
         try:
-            hits = await active_rag_bench.query(
+            hits = await self.active_rag_bench.query(
                 query=payload.query,
                 top_k=payload.top_k,
                 strategy=payload.strategy,
@@ -578,40 +528,140 @@ def create_app(
             "results": [h.model_dump(mode="json") for h in hits],
         }
 
-    @app.get("/api/research/summary")
-    async def get_research_summary_endpoint() -> dict[str, Any]:
-        summary = load_research_summary(cfg.db_path)
-        memory = PersistentReflexionMemory(cfg.db_path)
-        return {
-            "reflexion_lessons_count": memory.count(),
-            **summary,
-        }
+    def get_research_summary(self) -> dict[str, Any]:
+        summary = load_research_summary(self.cfg.db_path)
+        memory = PersistentReflexionMemory(self.cfg.db_path)
+        return {"reflexion_lessons_count": memory.count(), **summary}
 
-    @app.post("/api/research/run")
-    async def run_research_endpoint(
-        limit: Annotated[int, Query(ge=1, le=50)] = 12,
-    ) -> dict[str, Any]:
-        tasks = list(builtin_tasks.values())[: min(limit, len(builtin_tasks))]
+    async def run_research(self, limit: int) -> dict[str, Any]:
+        tasks = list(self.builtin_tasks.values())[: min(limit, len(self.builtin_tasks))]
         scaling = await run_test_time_scaling_study(
             tasks=tasks,
-            settings=cfg,
+            settings=self.cfg,
             include_neural=False,
         )
-        samples = await generate_candidate_dataset(tasks=tasks, settings=cfg)
+        samples = await generate_candidate_dataset(tasks=tasks, settings=self.cfg)
         split = max(2, min(len(tasks) - 1, round(len(tasks) * 0.67)))
         verifier = evaluate_verifier_heldout(
             samples,
             {t.task_id for t in tasks[:split]},
             {t.task_id for t in tasks[split:]},
         )
-        memory = PersistentReflexionMemory(cfg.db_path)
-        mem_report = await run_memory_ablation(tasks=tasks, memory=memory, settings=cfg)
-        save_research_section(cfg.db_path, "scaling", scaling.model_dump(mode="json"))
-        save_research_section(cfg.db_path, "verifier", verifier.model_dump(mode="json"))
-        save_research_section(cfg.db_path, "memory", mem_report.model_dump(mode="json"))
+        memory = PersistentReflexionMemory(self.cfg.db_path)
+        mem_report = await run_memory_ablation(tasks=tasks, memory=memory, settings=self.cfg)
+        save_research_section(self.cfg.db_path, "scaling", scaling.model_dump(mode="json"))
+        save_research_section(self.cfg.db_path, "verifier", verifier.model_dump(mode="json"))
+        save_research_section(self.cfg.db_path, "memory", mem_report.model_dump(mode="json"))
         return {
             "reflexion_lessons_count": memory.count(),
-            **load_research_summary(cfg.db_path),
+            **load_research_summary(self.cfg.db_path),
         }
+
+
+def create_app(
+    settings: ForgeSettings | None = None,
+    rag_bench_client: RagBenchClient | None = None,
+) -> FastAPI:
+    """Construct and configure the Forge Agent FastAPI application."""
+    cfg = settings or get_settings()
+    state = _AppState(cfg=cfg, rag_bench_client=rag_bench_client)
+
+    app = FastAPI(
+        title="Forge Agent",
+        version="0.3.0",
+        description=(
+            "Multi-agent coding pipeline with OTel, Prometheus, Auth/RateLimit, and HITL gates."
+        ),
+    )
+    metrics_registry = PrometheusMetricsRegistry("forge-agent")
+    app.add_middleware(
+        SecurityAndMetricsMiddleware,
+        registry=metrics_registry,
+        api_key=cfg.api_key,
+        rate_limit_rpm=cfg.rate_limit_rpm,
+    )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cfg.cors_origins,
+        allow_credentials="*" not in cfg.cors_origins,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.get("/", response_class=HTMLResponse)
+    async def dashboard() -> HTMLResponse:
+        return state.dashboard()
+
+    @app.get("/health")
+    async def health() -> dict[str, str]:
+        return state.health()
+
+    @app.get("/api/tasks")
+    async def list_tasks() -> list[dict[str, str]]:
+        return state.list_tasks()
+
+    @app.post("/api/runs")
+    async def start_run(req: StartRunRequest) -> dict[str, str]:
+        return await state.start_run(req)
+
+    @app.get("/api/runs")
+    async def list_runs(
+        limit: Annotated[int, Query(ge=1, le=200)] = 30,
+    ) -> list[RunMetrics]:
+        return state.store.list_runs(limit=limit)
+
+    @app.get("/api/runs/{run_id}")
+    async def get_run_detail(run_id: str) -> dict[str, Any]:
+        return state.get_run_detail(run_id)
+
+    @app.get("/api/runs/{run_id}/events")
+    async def stream_run_events(run_id: str) -> EventSourceResponse:
+        return await state.stream_run_events(run_id)
+
+    @app.get("/api/approvals")
+    async def list_pending_approvals() -> list[ApprovalRequest]:
+        return state.list_pending_approvals()
+
+    @app.post("/api/approvals/{request_id}")
+    async def submit_approval(request_id: str, payload: ApprovalDecisionPayload) -> dict[str, Any]:
+        return state.submit_approval(request_id, payload)
+
+    @app.post("/api/benchmarks/ablate")
+    async def run_ablation(req: AblationRunRequest) -> dict[str, Any]:
+        return await state.run_ablation(req)
+
+    @app.get("/api/benchmarks/latest")
+    async def get_latest_ablation() -> dict[str, Any]:
+        return state.get_latest_ablation()
+
+    @app.get("/api/polyglot-map")
+    async def polyglot_map(workspace_path: str = ".") -> dict[str, Any]:
+        return state.polyglot_map(workspace_path)
+
+    @app.get("/api/swebench-lite")
+    async def swebench_lite_endpoint(
+        limit: Annotated[int, Query(ge=1, le=15)] = 6,
+    ) -> dict[str, Any]:
+        return state.swebench_lite(limit)
+
+    @app.post("/api/swebench-localize")
+    async def swebench_localize_endpoint(
+        limit: Annotated[int, Query(ge=1, le=8)] = 4,
+    ) -> dict[str, Any]:
+        return state.swebench_localize(limit)
+
+    @app.post("/api/rag/query")
+    async def rag_query_endpoint(payload: RagQueryPayload) -> dict[str, Any]:
+        return await state.rag_query(payload)
+
+    @app.get("/api/research/summary")
+    async def get_research_summary_endpoint() -> dict[str, Any]:
+        return state.get_research_summary()
+
+    @app.post("/api/research/run")
+    async def run_research_endpoint(
+        limit: Annotated[int, Query(ge=1, le=50)] = 12,
+    ) -> dict[str, Any]:
+        return await state.run_research(limit)
 
     return app

@@ -107,14 +107,37 @@ runs:
             f"- **Cross-file edges:** `{edges}`",
             f"- **High-risk findings:** `{high}` | **Warnings:** `{warn}`",
         ]
+        def _clean_cell(val: object) -> str:
+            return str(val).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+
+        def _md_code_span(val: object) -> str:
+            text = _clean_cell(val)
+            if not text:
+                return ""
+            longest = 0
+            cur = 0
+            for ch in text:
+                if ch == "`":
+                    cur += 1
+                    longest = max(longest, cur)
+                else:
+                    cur = 0
+            fence = "`" * (longest + 1)
+            needs_pad = (
+                text.startswith("`")
+                or text.endswith("`")
+                or (text.startswith(" ") and text.endswith(" ") and bool(text.strip(" ")))
+            )
+            return f"{fence} {text} {fence}" if needs_pad else f"{fence}{text}{fence}"
+
         if findings:
             lines.extend(["", "| Severity | File | Rule | Detail |", "|---|---|---|---|"])
             for f in findings[:20]:
                 sev = "HIGH" if f.get("severity") == "high" else "WARN"
-                path = str(f.get("path", "")).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
-                rule = str(f.get("rule", "")).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
-                detail = str(f.get("detail", "")).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
-                lines.append(f"| `{sev}` | `{path}` | `{rule}` | {detail} |")
+                path = _md_code_span(f.get("path", ""))
+                rule = _md_code_span(f.get("rule", ""))
+                detail = _clean_cell(f.get("detail", ""))
+                lines.append(f"| `{sev}` | {path} | {rule} | {detail} |")
             if len(findings) > 20:
                 lines.append(f"\n_...and {len(findings) - 20} more finding(s)._")
 

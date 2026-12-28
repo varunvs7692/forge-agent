@@ -161,3 +161,42 @@ def test_action_snippet_sanitizes_newlines_and_pipes_in_table_cells(tmp_path: Pa
     assert "`rule\\|one two three`" in row
     assert "msg\\|line1 line2 line3" in row
     assert "_...and 2 more finding(s)._" in md
+
+
+def test_action_snippet_escapes_backticks_in_path_and_rule(tmp_path: Path) -> None:
+    payload = {
+        "high_risk_count": 1,
+        "warning_count": 2,
+        "files_scanned": 3,
+        "cross_file_edges": 0,
+        "languages_detected": ["python"],
+        "findings": [
+            {
+                "severity": "high",
+                "path": "src/a`b.py",
+                "rule": "rule``name",
+                "detail": "Function `foo` triggered check",
+            },
+            {
+                "severity": "warn",
+                "path": "`edge`",
+                "rule": "`",
+                "detail": "wrapped backticks",
+            },
+            {
+                "severity": "warn",
+                "path": "",
+                "rule": "",
+                "detail": "empty cells",
+            },
+        ],
+    }
+    proc, _, _, md = _run_action_snippet(tmp_path, payload, strict="true")
+    assert proc.returncode == 0, proc.stderr
+
+    lines = md.splitlines()
+    assert (
+        "| `HIGH` | ``src/a`b.py`` | ```rule``name``` | Function `foo` triggered check |" in lines
+    )
+    assert "| `WARN` | `` `edge` `` | `` ` `` | wrapped backticks |" in lines
+    assert "| `WARN` |  |  | empty cells |" in lines
