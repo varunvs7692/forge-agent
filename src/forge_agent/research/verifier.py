@@ -206,6 +206,11 @@ class LearnedPatchVerifier:
         self.clf.fit(x_scaled, y)
         self._fitted = True
 
+    @property
+    def is_fitted(self) -> bool:
+        """Return whether fit() has completed."""
+        return self._fitted
+
     def predict_proba(self, features: list[list[float]]) -> list[float]:
         """Return calibrated probability estimates P(resolved=True) without running tests."""
         if not self._fitted:
@@ -214,6 +219,23 @@ class LearnedPatchVerifier:
         x_scaled = self.scaler.transform(x)
         probs = self.clf.predict_proba(x_scaled)[:, 1]
         return [round(float(p), 6) for p in probs]
+
+    def score_candidates(
+        self,
+        issue_text: str,
+        before_files: dict[str, str],
+        candidates: list[dict[str, str]],
+    ) -> list[float]:
+        """Return P(resolved=True) for candidate workspace snapshots without running tests."""
+        if not self._fitted:
+            raise RuntimeError("LearnedPatchVerifier must be fitted before score_candidates().")
+        if not candidates:
+            return []
+        features = [
+            extract_patch_features(issue_text, before_files, after_files)
+            for after_files in candidates
+        ]
+        return self.predict_proba(features)
 
     def feature_weights(self) -> dict[str, float]:
         """Return standardized coefficients (LogReg) or zero-filled names (tree models)."""
