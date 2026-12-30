@@ -31,6 +31,10 @@ inputs:
     description: 'Python version used to run forge-agent.'
     required: false
     default: '3.11'
+  sarif-output:
+    description: 'Optional path to write a SARIF v2.1.0 report for GitHub Code Scanning upload.'
+    required: false
+    default: ''
 
 outputs:
   high-risk-count:
@@ -45,6 +49,9 @@ outputs:
   cross-file-edges:
     description: 'Number of cross-file Tree-sitter dependency edges indexed.'
     value: ${{ steps.audit.outputs.cross_file_edges }}
+  sarif-output:
+    description: 'Path to the generated SARIF v2.1.0 report (empty when sarif-output input is unset).'
+    value: ${{ steps.audit.outputs.sarif_output }}
 
 runs:
   using: 'composite'
@@ -72,14 +79,26 @@ runs:
         FORGE_STRICT: ${{ inputs.strict }}
         FORGE_MAX_FILES: ${{ inputs.max-files }}
         FORGE_INCLUDE_TESTS: ${{ inputs.include-tests }}
+        FORGE_SARIF_OUTPUT: ${{ inputs.sarif-output }}
       run: |
         set -euo pipefail
-        ARGS=("${FORGE_PATH}" "--max-files" "${FORGE_MAX_FILES}" "--json")
+        BASE_ARGS=("${FORGE_PATH}" "--max-files" "${FORGE_MAX_FILES}")
         if [ "${FORGE_INCLUDE_TESTS}" = "true" ]; then
-          ARGS+=("--include-tests")
+          BASE_ARGS+=("--include-tests")
         fi
 
-        forge audit "${ARGS[@]}" > "${RUNNER_TEMP}/forge_audit.json"
+        forge audit "${BASE_ARGS[@]}" --json > "${RUNNER_TEMP}/forge_audit.json"
+
+        SARIF_OUT=""
+        if [ -n "${FORGE_SARIF_OUTPUT}" ]; then
+          if [[ "${FORGE_SARIF_OUTPUT}" == *$'\n'* || "${FORGE_SARIF_OUTPUT}" == *$'\r'* ]]; then
+            echo "::error::sarif-output must not contain newlines."
+            exit 1
+          fi
+          forge audit "${BASE_ARGS[@]}" --format sarif --output "${FORGE_SARIF_OUTPUT}"
+          SARIF_OUT="${FORGE_SARIF_OUTPUT}"
+        fi
+        printf 'sarif_output=%s\n' "${SARIF_OUT}" >> "${GITHUB_OUTPUT}"
 
         python - <<'PY'
         import json, os, pathlib, re, sys

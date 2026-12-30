@@ -21,6 +21,7 @@ from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field, StringConstraints
 from sse_starlette.sse import EventSourceResponse
 
+from forge_agent import __version__
 from forge_agent.agents.orchestrator import materialize_task_workspace, run_workspace_task
 from forge_agent.api.telemetry_middleware import (
     PrometheusMetricsRegistry,
@@ -583,7 +584,7 @@ def create_app(
 
     app = FastAPI(
         title="Forge Agent",
-        version="0.3.0",
+        version=__version__,
         description=(
             "Multi-agent coding pipeline with OTel, Prometheus, Auth/RateLimit, and HITL gates."
         ),

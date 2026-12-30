@@ -40,14 +40,24 @@ jobs:
           max-files: '80'
           include-tests: 'false'
           comment-pr: 'false'
+          sarif-output: ${{ runner.temp }}/forge_audit.sarif
       - name: Assert action outputs
         shell: bash
         env:
           FILES: ${{ steps.dogfood.outputs.files-scanned }}
           EDGES: ${{ steps.dogfood.outputs.cross-file-edges }}
           HIGH: ${{ steps.dogfood.outputs.high-risk-count }}
+          SARIF_PATH: ${{ steps.dogfood.outputs.sarif-output }}
         run: |
-          echo "files-scanned=${FILES} cross-file-edges=${EDGES} high-risk-count=${HIGH}"
+          echo "files-scanned=${FILES} cross-file-edges=${EDGES} high-risk-count=${HIGH} sarif=${SARIF_PATH}"
           test "${FILES}" -gt 0
           test "${EDGES}" -gt 0
           test "${HIGH}" -eq 0
+          test -s "${SARIF_PATH}"
+          python - <<'PY'
+          import json, os, pathlib
+          data = json.loads(pathlib.Path(os.environ["SARIF_PATH"]).read_text(encoding="utf-8"))
+          assert data["version"] == "2.1.0"
+          assert len(data["runs"]) == 1
+          assert data["runs"][0]["results"] == []
+          PY

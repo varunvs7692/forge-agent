@@ -29,6 +29,7 @@ class FileAuditFinding(BaseModel):
     severity: str
     rule: str
     detail: str
+    line: int | None = Field(default=None, ge=1)
 
 
 class WorkspaceAuditReport(BaseModel):

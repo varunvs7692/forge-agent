@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import shutil
 import subprocess
 import sys
+from enum import StrEnum
 from pathlib import Path
 from typing import Annotated
 
@@ -42,7 +44,9 @@ from forge_agent.research import (
 )
 from forge_agent.retrieval.treesitter_map import build_polyglot_pagerank_map
 from forge_agent.sandbox.hitl import ApprovalBroker, ApprovalPolicy
+from forge_agent.sandbox.sarif import render_sarif_json
 from forge_agent.toolkit import (
+    WorkspaceAuditReport,
     audit_workspace,
     generate_mcp_client_config,
     locate_relevant_files,
@@ -411,6 +415,37 @@ def locate_cmd(
     console.print(table)
 
 
+class AuditOutputFormat(StrEnum):
+    """Supported output formats for `forge audit`."""
+
+    TABLE = "table"
+    JSON = "json"
+    SARIF = "sarif"
+
+
+def _render_audit_table(report: WorkspaceAuditReport, target_console: Console) -> None:
+    target_console.print(
+        f"[cyan]Workspace:[/cyan] {report.workspace} | "
+        f"[cyan]Scanned:[/cyan] {report.files_scanned} files | "
+        f"[cyan]Languages:[/cyan] {report.languages_detected} | "
+        f"[cyan]Edges:[/cyan] {report.cross_file_edges}"
+    )
+    target_console.print(
+        f"[bold]Findings:[/bold] high={report.high_risk_count}, "
+        f"warnings={report.warning_count}"
+    )
+    if report.findings:
+        table = Table(title="Forge Code & Security Audit")
+        table.add_column("Severity")
+        table.add_column("File")
+        table.add_column("Rule")
+        table.add_column("Detail")
+        for f in report.findings[:25]:
+            sev = "[red]HIGH[/red]" if f.severity == "high" else "[yellow]WARN[/yellow]"
+            table.add_row(sev, f.path, f.rule, f.detail)
+        target_console.print(table)
+
+
 @app.command("audit")
 def audit_cmd(
     workspace: Annotated[Path, typer.Argument(help="Repository path to audit.")] = Path("."),
@@ -422,32 +457,40 @@ def audit_cmd(
         bool, typer.Option("--strict", help="Exit with code 1 if high-risk findings are detected.")
     ] = False,
     json_out: Annotated[bool, typer.Option("--json", help="Print machine-readable JSON.")] = False,
+    output_format: Annotated[
+        AuditOutputFormat,
+        typer.Option("--format", help="Output format: table, json, or sarif."),
+    ] = AuditOutputFormat.TABLE,
+    output: Annotated[
+        Path | None,
+        typer.Option("--output", help="Write audit report to a file (UTF-8, LF)."),
+    ] = None,
 ) -> None:
     """Audit any repo for secrets, shell injection patterns, AST anti-patterns & hotspots."""
+    if json_out and output_format == AuditOutputFormat.SARIF:
+        raise typer.BadParameter("Cannot combine --json with --format sarif.")
+    eff_format = AuditOutputFormat.JSON if json_out else output_format
     report = audit_workspace(workspace=workspace, max_files=max_files, include_tests=include_tests)
-    if json_out:
-        typer.echo(report.model_dump_json(indent=2))
+    if eff_format == AuditOutputFormat.JSON:
+        rendered = report.model_dump_json(indent=2)
+    elif eff_format == AuditOutputFormat.SARIF:
+        rendered = render_sarif_json(report, indent=2)
     else:
-        console.print(
-            f"[cyan]Workspace:[/cyan] {report.workspace} | "
-            f"[cyan]Scanned:[/cyan] {report.files_scanned} files | "
-            f"[cyan]Languages:[/cyan] {report.languages_detected} | "
-            f"[cyan]Edges:[/cyan] {report.cross_file_edges}"
-        )
-        console.print(
-            f"[bold]Findings:[/bold] high={report.high_risk_count}, "
-            f"warnings={report.warning_count}"
-        )
-        if report.findings:
-            table = Table(title="Forge Code & Security Audit")
-            table.add_column("Severity")
-            table.add_column("File")
-            table.add_column("Rule")
-            table.add_column("Detail")
-            for f in report.findings[:25]:
-                sev = "[red]HIGH[/red]" if f.severity == "high" else "[yellow]WARN[/yellow]"
-                table.add_row(sev, f.path, f.rule, f.detail)
-            console.print(table)
+        if output is not None:
+            buf = io.StringIO()
+            _render_audit_table(report, Console(file=buf, no_color=True, width=120))
+            rendered = buf.getvalue().rstrip("\r\n")
+        else:
+            rendered = ""
+            _render_audit_table(report, console)
+
+    if output is not None:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        normalized = rendered.replace("\r\n", "\n").replace("\r", "\n")
+        output.write_text(normalized + "\n", encoding="utf-8", newline="\n")
+    elif eff_format != AuditOutputFormat.TABLE:
+        typer.echo(rendered)
+
     if strict and report.high_risk_count > 0:
         raise typer.Exit(code=1)
 

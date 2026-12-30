@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import shutil
 import tempfile
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from forge_agent.agents.multi_agent import run_multi_agent
 from forge_agent.agents.single_agent import AgentExecutionOutcome
@@ -18,6 +20,11 @@ from forge_agent.retrieval.ast_map import IGNORED_DIRS
 from forge_agent.retrieval.hybrid_retriever import HybridCodeRetriever
 from forge_agent.sandbox.hitl import ApprovalBroker, ApprovalPolicy
 from forge_agent.sandbox.runner import SandboxBackend
+
+if TYPE_CHECKING:
+    from forge_agent.research.verifier import LearnedPatchVerifier
+
+_VERIFIER_SCORE_WEIGHT = 1.0
 
 
 def _candidate_utility(
@@ -37,6 +44,66 @@ def _candidate_utility(
     return base - (0.5 * changed_lines) - (10.0 * cost_usd)
 
 
+def _snapshot_candidate_files(
+    workspace: Path,
+    results: list[tuple[float, AgentExecutionOutcome, Path, list[str], str]],
+) -> tuple[dict[str, str], list[dict[str, str]]]:
+    touched = sorted({rel for _sc, _out, _repo, files, _diff in results for rel in files})
+    before_files: dict[str, str] = {}
+    for rel in touched:
+        src = workspace / rel
+        if src.exists():
+            try:
+                before_files[rel] = src.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+
+    after_snapshots: list[dict[str, str]] = []
+    for _sc, _out, repo_copy, files, _diff in results:
+        after_map = dict(before_files)
+        for rel in files:
+            dst = repo_copy / rel
+            if dst.exists():
+                try:
+                    after_map[rel] = dst.read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError):
+                    continue
+            else:
+                after_map.pop(rel, None)
+        after_snapshots.append(after_map)
+    return before_files, after_snapshots
+
+
+def _select_winner(
+    workspace: Path,
+    issue_description: str,
+    results: list[tuple[float, AgentExecutionOutcome, Path, list[str], str]],
+    verifier: LearnedPatchVerifier | None,
+) -> tuple[int, float, list[float] | None]:
+    if verifier is None:
+        winner_idx = max(range(len(results)), key=lambda i: results[i][0])
+        return winner_idx, results[winner_idx][0], None
+
+    before_files, after_snapshots = _snapshot_candidate_files(workspace, results)
+    v_scores = [
+        float(s)
+        for s in verifier.score_candidates(issue_description, before_files, after_snapshots)
+    ]
+    if len(v_scores) != len(results):
+        raise RuntimeError(
+            f"LearnedPatchVerifier returned {len(v_scores)} scores for {len(results)} candidates."
+        )
+    adjusted = [
+        results[i][0] + (_VERIFIER_SCORE_WEIGHT * v_scores[i])
+        for i in range(len(results))
+    ]
+    winner_idx = max(
+        range(len(results)),
+        key=lambda i: (round(adjusted[i], 6), v_scores[i]),
+    )
+    return winner_idx, adjusted[winner_idx], v_scores
+
+
 async def run_best_of_n_swarm(
     workspace: Path,
     issue_description: str,
@@ -46,8 +113,17 @@ async def run_best_of_n_swarm(
     tracer: RunTracer,
     cfg: ForgeSettings,
     n_candidates: int = 3,
+    verifier: LearnedPatchVerifier | None = None,
 ) -> tuple[AgentExecutionOutcome, list[str], str]:
-    """Run N diverse candidate pipelines in parallel sandboxes and apply the winning patch."""
+    """Run N diverse candidate pipelines in parallel sandboxes and apply the winning patch.
+
+    When a fitted `verifier` is supplied, its zero-execution scores blend with and break
+    ties among candidate utility scores and are recorded in the swarm trace span metadata.
+    With `verifier=None` (default), existing behavior and scoring are preserved 100%.
+    """
+    if verifier is not None and hasattr(verifier, "is_fitted") and not verifier.is_fitted:
+        raise RuntimeError("LearnedPatchVerifier must be fitted before scoring candidates.")
+
     arms: list[tuple[RetrievalMode, bool]] = [
         (RetrievalMode.HYBRID_RRF, True),
         (RetrievalMode.BM25, True),
@@ -112,11 +188,26 @@ async def run_best_of_n_swarm(
             results = await asyncio.gather(
                 *(_run_candidate(i, mode, critic) for i, (mode, critic) in enumerate(arms))
             )
-            winner_score, winner_out, winner_repo, winner_files, winner_diff = max(
-                results, key=lambda item: item[0]
+            winner_idx, winner_score, v_scores = _select_winner(
+                workspace=workspace,
+                issue_description=issue_description,
+                results=results,
+                verifier=verifier,
             )
+            _base_score, winner_out, winner_repo, winner_files, winner_diff = results[winner_idx]
+            s_span.set_attribute("swarm.winner_index", winner_idx)
             s_span.set_attribute("swarm.winner_score", round(winner_score, 3))
             s_span.set_attribute("swarm.winner_files", ",".join(winner_files))
+            if v_scores is not None:
+                s_span.set_attribute("swarm.verifier_enabled", True)
+                s_span.set_attribute(
+                    "swarm.verifier_scores",
+                    json.dumps({f"c{i}": round(sc, 6) for i, sc in enumerate(v_scores)}),
+                )
+                s_span.set_attribute(
+                    "swarm.winner_verifier_score",
+                    round(v_scores[winner_idx], 6),
+                )
 
             # Aggregate total token usage & cost across the whole swarm for honest accounting
             total_usage = TokenUsage()
