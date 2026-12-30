@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -302,8 +303,9 @@ def test_cli_audit_sarif_json_table_output_and_strict_exit(tmp_path: Path) -> No
 
     # Conflicting --json and --format sarif fails cleanly
     res_conflict = runner.invoke(app, ["audit", str(repo), "--json", "--format", "sarif"])
-    assert res_conflict.exit_code != 0
-    assert "Cannot combine --json with --format sarif" in res_conflict.output
+    assert res_conflict.exit_code == 2
+    plain_err = " ".join(re.sub(r"\x1b\[[0-9;]*m", "", res_conflict.output).split())
+    assert "Cannot combine --json with --format sarif" in plain_err
 
 
 def test_action_yml_exposes_sarif_output_contract() -> None:
