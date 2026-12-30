@@ -154,6 +154,23 @@ def test_normalize_artifact_uri_handles_windows_and_spaces() -> None:
     )
     assert normalize_artifact_uri("/abs/path/app.py", workspace="/abs/path") == "app.py"
     assert normalize_artifact_uri("/abs/path/app.py") == "abs/path/app.py"
+    assert normalize_artifact_uri("/other/app.py", workspace="/abs/path") == "file:///other/app.py"
+    assert normalize_artifact_uri("src/../pkg/app.py") == "pkg/app.py"
+    assert normalize_artifact_uri("src/./app.py") == "src/app.py"
+    assert (
+        normalize_artifact_uri(r"D:\Repo\sub\..\src\app.py", workspace=r"d:\Repo")
+        == "src/app.py"
+    )
+    assert (
+        normalize_artifact_uri(r"D:\Repo2\app.py", workspace=r"D:\Repo")
+        == "file:///D:/Repo2/app.py"
+    )
+    assert normalize_artifact_uri(r"C:\other\ext.py") == "file:///C:/other/ext.py"
+    assert (
+        normalize_artifact_uri(r"\\server\share\sub\..\app.py")
+        == "file://server/share/app.py"
+    )
+    assert normalize_artifact_uri("../outside.py") == "../outside.py"
     assert normalize_artifact_uri("") == "."
 
 
@@ -270,6 +287,18 @@ def test_cli_audit_sarif_json_table_output_and_strict_exit(tmp_path: Path) -> No
     assert sarif_stdout["version"] == "2.1.0"
     assert sarif_stdout["runs"][0]["results"][0]["ruleId"] == "forge/os_system"
     assert sarif_stdout["runs"][0]["results"][0]["level"] == "error"
+    assert (
+        sarif_stdout["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["region"]
+        == {"startLine": 3}
+    )
+
+    # --output pointing to an existing directory fails cleanly with exit code 2
+    res_dir_out = runner.invoke(
+        app, ["audit", str(repo), "--format", "sarif", "--output", str(tmp_path)]
+    )
+    assert res_dir_out.exit_code == 2
+    plain_dir_err = " ".join(re.sub(r"\x1b\[[0-9;]*m", "", res_dir_out.output).split())
+    assert "directory" in plain_dir_err
 
     # --format sarif --output with --strict still writes LF UTF-8 file and exits 1
     sarif_file = tmp_path / "nested" / "report.sarif"
@@ -527,3 +556,160 @@ async def test_best_of_n_with_real_fitted_verifier(
     parsed_scores = json.loads(str(span.attributes["swarm.verifier_scores"]))
     assert set(parsed_scores.keys()) == {"c0", "c1"}
     assert all(0.0 <= float(v) <= 1.0 for v in parsed_scores.values())
+
+
+def test_sarif_omits_uri_base_id_for_external_uris_and_populates_real_lines(
+    tmp_path: Path,
+) -> None:
+    ext_report = WorkspaceAuditReport(
+        workspace=r"D:\repo",
+        files_scanned=3,
+        languages_detected=["python"],
+        cross_file_edges=0,
+        high_risk_count=3,
+        warning_count=0,
+        findings=[
+            FileAuditFinding(
+                path=r"C:\other\ext.py", severity="high", rule="os_system", detail="a"
+            ),
+            FileAuditFinding(path="../outside.py", severity="high", rule="os_system", detail="b"),
+            FileAuditFinding(path=r"D:\repo\ok.py", severity="high", rule="os_system", detail="c"),
+        ],
+    )
+    ext_sarif = audit_report_to_sarif(ext_report)
+    locs = [
+        r["locations"][0]["physicalLocation"]["artifactLocation"]
+        for r in ext_sarif["runs"][0]["results"]
+    ]
+    by_uri = {loc["uri"]: loc for loc in locs}
+    assert "uriBaseId" not in by_uri["file:///C:/other/ext.py"]
+    assert "uriBaseId" not in by_uri["../outside.py"]
+    assert by_uri["ok.py"]["uriBaseId"] == "%SRCROOT%"
+
+    # Real audit_workspace populates accurate 1-based lines for SARIF region.startLine.
+    fake_tok = "ghp_" + "AbCdEf0123456789GhIjKlMn"
+    branches = "\n".join(f"    if x == {i}:\n        return {i}" for i in range(18))
+    (tmp_path / "sample.py").write_text(
+        "import os\n"
+        f'TOKEN = "{fake_tok}"\n'
+        "def messy(x: int, cache: list[int] = []) -> int:\n"
+        "    try:\n"
+        "        os.system('echo hi')\n"
+        "    except:\n"
+        "        pass\n"
+        f"{branches}\n"
+        "    return 0\n",
+        encoding="utf-8",
+    )
+    from forge_agent.toolkit import audit_workspace
+
+    rep = audit_workspace(tmp_path, include_tests=True)
+    line_by_rule = {f.rule: f.line for f in rep.findings}
+    assert line_by_rule["hardcoded_secret"] == 2
+    assert line_by_rule["mutable_default_arg"] == 3
+    assert line_by_rule["high_cyclomatic_complexity"] == 3
+    assert line_by_rule["os_system"] == 5
+    assert line_by_rule["bare_except_clause"] == 6
+
+    real_sarif = audit_report_to_sarif(rep)
+    for res in real_sarif["runs"][0]["results"]:
+        rule_name = res["ruleId"].removeprefix("forge/")
+        assert res["locations"][0]["physicalLocation"]["region"] == {
+            "startLine": line_by_rule[rule_name]
+        }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_score", [float("nan"), float("inf"), float("-inf")])
+async def test_best_of_n_rejects_non_finite_verifier_scores(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_score: float
+) -> None:
+    (tmp_path / "app.py").write_text("x = 0\n", encoding="utf-8")
+
+    async def _fake_multi_agent(**kwargs: Any) -> AgentExecutionOutcome:
+        tools = kwargs["tools"]
+        ret_mode: RetrievalMode = kwargs["retrieval_mode"]
+        tag = "cand_a" if ret_mode == RetrievalMode.HYBRID_RRF else "cand_b"
+        (tools.workspace / "app.py").write_text(f"# {tag}\n", encoding="utf-8")
+        tools.modified_files.add("app.py")
+        return AgentExecutionOutcome(
+            summary=tag,
+            usage=TokenUsage(prompt_tokens=1, completion_tokens=1),
+            cost_usd=0.01,
+            steps=1,
+            repairs=0,
+            failure_mode=FailureMode.NONE,
+        )
+
+    monkeypatch.setattr(best_of_n, "run_multi_agent", _fake_multi_agent)
+    bad_ver = _StubVerifier({"cand_a": bad_score, "cand_b": 0.9})
+    with pytest.raises(RuntimeError, match="non-finite"):
+        await best_of_n.run_best_of_n_swarm(
+            workspace=tmp_path,
+            issue_description="Fix x",
+            test_command="pytest -q",
+            provider=_NoopProvider(),
+            sandbox=_FixedSandbox({"cand_a": False, "cand_b": True}),
+            tracer=RunTracer(run_id="bon_nonfinite"),
+            cfg=ForgeSettings(db_path=tmp_path / "nf.db"),
+            n_candidates=2,
+            verifier=bad_ver,
+        )
+
+
+@pytest.mark.asyncio
+async def test_best_of_n_resolved_flag_and_failure_mode_not_fooled_by_large_verifier_score(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def _fake_multi_agent(**kwargs: Any) -> AgentExecutionOutcome:
+        tools = kwargs["tools"]
+        ret_mode: RetrievalMode = kwargs["retrieval_mode"]
+        tag = "failing_a" if ret_mode == RetrievalMode.HYBRID_RRF else "passing_b"
+        (tools.workspace / "app.py").write_text(f"# {tag}\n", encoding="utf-8")
+        tools.modified_files.add("app.py")
+        return AgentExecutionOutcome(
+            summary=tag,
+            usage=TokenUsage(prompt_tokens=1, completion_tokens=1),
+            cost_usd=0.01,
+            steps=1,
+            repairs=0,
+            # Simulate agent believing it succeeded even when sandbox tests fail.
+            failure_mode=FailureMode.NONE,
+        )
+
+    monkeypatch.setattr(best_of_n, "run_multi_agent", _fake_multi_agent)
+
+    # 1. Even with a huge finite verifier score (2000.0), unresolved must never beat resolved.
+    ws_dom = tmp_path / "ws_dom"
+    ws_dom.mkdir()
+    (ws_dom / "app.py").write_text("x = 0\n", encoding="utf-8")
+    out_dom, _files, _diff = await best_of_n.run_best_of_n_swarm(
+        workspace=ws_dom,
+        issue_description="Fix x",
+        test_command="pytest -q",
+        provider=_NoopProvider(),
+        sandbox=_FixedSandbox({"failing_a": False, "passing_b": True}),
+        tracer=RunTracer(run_id="bon_large_score"),
+        cfg=ForgeSettings(db_path=tmp_path / "dom.db"),
+        n_candidates=2,
+        verifier=_StubVerifier({"failing_a": 2000.0, "passing_b": 0.1}),
+    )
+    assert out_dom.failure_mode == FailureMode.NONE
+    assert "passing_b" in (ws_dom / "app.py").read_text(encoding="utf-8")
+
+    # 2. When ALL candidates fail tests, failure_mode must never be FailureMode.NONE.
+    ws_fail = tmp_path / "ws_fail"
+    ws_fail.mkdir()
+    (ws_fail / "app.py").write_text("x = 0\n", encoding="utf-8")
+    out_fail, _files2, _diff2 = await best_of_n.run_best_of_n_swarm(
+        workspace=ws_fail,
+        issue_description="Fix x",
+        test_command="pytest -q",
+        provider=_NoopProvider(),
+        sandbox=_FixedSandbox({"failing_a": False, "passing_b": False}),
+        tracer=RunTracer(run_id="bon_all_fail"),
+        cfg=ForgeSettings(db_path=tmp_path / "fail.db"),
+        n_candidates=2,
+        verifier=_StubVerifier({"failing_a": 600.0, "passing_b": 550.0}),
+    )
+    assert out_fail.failure_mode == FailureMode.TEST_FAILURE

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import shutil
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -44,11 +46,21 @@ def _candidate_utility(
     return base - (0.5 * changed_lines) - (10.0 * cost_usd)
 
 
+@dataclass(frozen=True)
+class _CandidateResult:
+    score: float
+    resolved: bool
+    outcome: AgentExecutionOutcome
+    repo_copy: Path
+    modified_files: list[str]
+    diff: str
+
+
 def _snapshot_candidate_files(
     workspace: Path,
-    results: list[tuple[float, AgentExecutionOutcome, Path, list[str], str]],
+    results: list[_CandidateResult],
 ) -> tuple[dict[str, str], list[dict[str, str]]]:
-    touched = sorted({rel for _sc, _out, _repo, files, _diff in results for rel in files})
+    touched = sorted({rel for cand in results for rel in cand.modified_files})
     before_files: dict[str, str] = {}
     for rel in touched:
         src = workspace / rel
@@ -59,10 +71,10 @@ def _snapshot_candidate_files(
                 continue
 
     after_snapshots: list[dict[str, str]] = []
-    for _sc, _out, repo_copy, files, _diff in results:
+    for cand in results:
         after_map = dict(before_files)
-        for rel in files:
-            dst = repo_copy / rel
+        for rel in cand.modified_files:
+            dst = cand.repo_copy / rel
             if dst.exists():
                 try:
                     after_map[rel] = dst.read_text(encoding="utf-8")
@@ -77,12 +89,12 @@ def _snapshot_candidate_files(
 def _select_winner(
     workspace: Path,
     issue_description: str,
-    results: list[tuple[float, AgentExecutionOutcome, Path, list[str], str]],
+    results: list[_CandidateResult],
     verifier: LearnedPatchVerifier | None,
 ) -> tuple[int, float, list[float] | None]:
     if verifier is None:
-        winner_idx = max(range(len(results)), key=lambda i: results[i][0])
-        return winner_idx, results[winner_idx][0], None
+        winner_idx = max(range(len(results)), key=lambda i: results[i].score)
+        return winner_idx, results[winner_idx].score, None
 
     before_files, after_snapshots = _snapshot_candidate_files(workspace, results)
     v_scores = [
@@ -93,13 +105,16 @@ def _select_winner(
         raise RuntimeError(
             f"LearnedPatchVerifier returned {len(v_scores)} scores for {len(results)} candidates."
         )
+    for score in v_scores:
+        if not math.isfinite(score):
+            raise RuntimeError(f"LearnedPatchVerifier returned non-finite score {score!r}.")
     adjusted = [
-        results[i][0] + (_VERIFIER_SCORE_WEIGHT * v_scores[i])
+        results[i].score + (_VERIFIER_SCORE_WEIGHT * v_scores[i])
         for i in range(len(results))
     ]
     winner_idx = max(
         range(len(results)),
-        key=lambda i: (round(adjusted[i], 6), v_scores[i]),
+        key=lambda i: (results[i].resolved, round(adjusted[i], 6), v_scores[i]),
     )
     return winner_idx, adjusted[winner_idx], v_scores
 
@@ -136,7 +151,7 @@ async def run_best_of_n_swarm(
         idx: int,
         ret_mode: RetrievalMode,
         use_critic: bool,
-    ) -> tuple[float, AgentExecutionOutcome, Path, list[str], str]:
+    ) -> _CandidateResult:
         tmp = Path(tempfile.mkdtemp(prefix=f"forge_bon_{idx}_"))
         temp_dirs.append(tmp)
         repo_copy = tmp / "repo"
@@ -177,7 +192,14 @@ async def run_best_of_n_swarm(
         resolved = verify.exit_code == 0 and not verify.timed_out
         diff = cand_tools.build_cumulative_diff()
         score = _candidate_utility(resolved, diff, outcome.cost_usd)
-        return score, outcome, repo_copy, sorted(cand_tools.modified_files), diff
+        return _CandidateResult(
+            score=score,
+            resolved=resolved,
+            outcome=outcome,
+            repo_copy=repo_copy,
+            modified_files=sorted(cand_tools.modified_files),
+            diff=diff,
+        )
 
     try:
         async with tracer.span(
@@ -194,7 +216,11 @@ async def run_best_of_n_swarm(
                 results=results,
                 verifier=verifier,
             )
-            _base_score, winner_out, winner_repo, winner_files, winner_diff = results[winner_idx]
+            winner = results[winner_idx]
+            winner_out = winner.outcome
+            winner_repo = winner.repo_copy
+            winner_files = winner.modified_files
+            winner_diff = winner.diff
             s_span.set_attribute("swarm.winner_index", winner_idx)
             s_span.set_attribute("swarm.winner_score", round(winner_score, 3))
             s_span.set_attribute("swarm.winner_files", ",".join(winner_files))
@@ -214,11 +240,11 @@ async def run_best_of_n_swarm(
             total_cost = 0.0
             total_steps = 0
             total_repairs = 0
-            for _sc, out, _repo, _files, _diff in results:
-                total_usage = total_usage.add(out.usage)
-                total_cost += out.cost_usd
-                total_steps += out.steps
-                total_repairs += out.repairs
+            for cand in results:
+                total_usage = total_usage.add(cand.outcome.usage)
+                total_cost += cand.outcome.cost_usd
+                total_steps += cand.outcome.steps
+                total_repairs += cand.outcome.repairs
 
             # Materialize winning file edits back onto target workspace
             for rel_path in winner_files:
@@ -239,8 +265,12 @@ async def run_best_of_n_swarm(
                 repairs=total_repairs,
                 failure_mode=(
                     FailureMode.NONE
-                    if winner_score >= 500.0
-                    else (winner_out.failure_mode or FailureMode.TEST_FAILURE)
+                    if winner.resolved
+                    else (
+                        winner_out.failure_mode
+                        if winner_out.failure_mode not in (None, FailureMode.NONE)
+                        else FailureMode.TEST_FAILURE
+                    )
                 ),
                 error=winner_out.error,
             )

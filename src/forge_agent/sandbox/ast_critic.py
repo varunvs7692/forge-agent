@@ -48,38 +48,59 @@ def cyclomatic_complexity(source: str) -> int:
     return _node_branch_complexity(tree)
 
 
-def max_function_complexity(source: str) -> tuple[str, int]:
-    """Return `(func_name, mccabe_score)` for the highest-complexity function in `source`."""
+def max_function_complexity_info(source: str) -> tuple[str, int, int | None]:
+    """Return `(func_name, mccabe_score, start_line)` for the most complex function."""
     try:
         tree = ast.parse(source)
     except SyntaxError:
-        return ("", 0)
+        return ("", 0, None)
     worst_name = ""
     worst_score = 0
+    worst_line: int | None = None
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             score = _node_branch_complexity(node)
             if score > worst_score:
                 worst_score = score
                 worst_name = node.name
+                lineno = int(getattr(node, "lineno", 0) or 0)
+                worst_line = lineno if lineno >= 1 else None
+    return (worst_name, worst_score, worst_line)
+
+
+def max_function_complexity(source: str) -> tuple[str, int]:
+    """Return `(func_name, mccabe_score)` for the highest-complexity function in `source`."""
+    worst_name, worst_score, _worst_line = max_function_complexity_info(source)
     return (worst_name, worst_score)
+
+
+def _record_first_line(found: dict[str, int], issue: str, lineno: int) -> None:
+    if lineno >= 1 and (issue not in found or lineno < found[issue]):
+        found[issue] = lineno
+
+
+def detect_ast_antipattern_lines(source: str) -> dict[str, int]:
+    """Detect bare excepts and mutable default arguments with earliest 1-based line numbers."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return {}
+    found: dict[str, int] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ExceptHandler) and node.type is None:
+            _record_first_line(found, "bare_except_clause", int(getattr(node, "lineno", 0) or 0))
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for default in node.args.defaults:
+                if isinstance(default, (ast.List, ast.Dict, ast.Set)):
+                    _record_first_line(
+                        found, "mutable_default_arg", int(getattr(node, "lineno", 0) or 0)
+                    )
+    return found
 
 
 def detect_ast_antipatterns(source: str) -> list[str]:
     """Detect bare excepts and mutable default arguments via AST inspection."""
-    try:
-        tree = ast.parse(source)
-    except SyntaxError:
-        return []
-    issues: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ExceptHandler) and node.type is None:
-            issues.append("bare_except_clause")
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            for default in node.args.defaults:
-                if isinstance(default, (ast.List, ast.Dict, ast.Set)):
-                    issues.append("mutable_default_arg")
-    return sorted(set(issues))
+    return sorted(detect_ast_antipattern_lines(source))
 
 
 def analyze_patch_ast(old_source: str, new_source: str) -> AstQualityReport:

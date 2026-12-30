@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import posixpath
 import re
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import quote
@@ -42,33 +43,77 @@ def _severity_to_level(severity: str) -> Literal["error", "warning"]:
     return "warning"
 
 
+_DRIVE_RE = re.compile(r"^[A-Za-z]:(?:/|$)")
+_UNC_RE = re.compile(r"^//[^/]+")
+
+
+def _normalize_slash_path(raw: str) -> str:
+    slashed = raw.replace("\\", "/")
+    if slashed.startswith("//") and not slashed.startswith("///"):
+        tail = re.sub(r"/{2,}", "/", slashed[2:]).strip("/")
+        if not tail:
+            return "."
+        parts = tail.split("/", 2)
+        if len(parts) <= 2:
+            return f"//{tail}"
+        rest = posixpath.normpath("/" + parts[2]).lstrip("/")
+        prefix = f"//{parts[0]}/{parts[1]}"
+        return f"{prefix}/{rest}" if rest else prefix
+
+    collapsed = re.sub(r"/{2,}", "/", slashed)
+    if _DRIVE_RE.match(collapsed):
+        drive = collapsed[:2]
+        rest = collapsed[2:]
+        if not rest or rest == "/":
+            return f"{drive}/"
+        norm_rest = posixpath.normpath(rest)
+        return f"{drive}{norm_rest}" if norm_rest.startswith("/") else f"{drive}/{norm_rest}"
+
+    return posixpath.normpath(collapsed)
+
+
 def _strip_workspace_prefix(normalized_path: str, workspace: str | None) -> str:
     if not workspace:
         return normalized_path
-    ws_norm = re.sub(r"/{2,}", "/", workspace.replace("\\", "/")).rstrip("/")
+    ws_norm = _normalize_slash_path(workspace).rstrip("/")
     if not ws_norm:
-        return normalized_path
+        return normalized_path[1:] if normalized_path.startswith("/") else normalized_path
+    if normalized_path == ws_norm:
+        return "."
     prefix = f"{ws_norm}/"
     if normalized_path.startswith(prefix):
         return normalized_path[len(prefix) :]
-    # Case-insensitive match handles Windows drive letter casing differences.
-    if (
-        len(ws_norm) >= 2
-        and ws_norm[1] == ":"
-        and normalized_path.lower().startswith(prefix.lower())
-    ):
-        return normalized_path[len(prefix) :]
+    # Case-insensitive match handles Windows drive letter and UNC share casing differences.
+    if _DRIVE_RE.match(ws_norm) or _UNC_RE.match(ws_norm):
+        if normalized_path.lower() == ws_norm.lower():
+            return "."
+        if normalized_path.lower().startswith(prefix.lower()):
+            return normalized_path[len(prefix) :]
     return normalized_path
 
 
 def normalize_artifact_uri(path: str, workspace: str | None = None) -> str:
-    """Normalize a finding file path into a forward-slash relative SARIF artifact URI."""
-    normalized = re.sub(r"/{2,}", "/", path.replace("\\", "/"))
+    """Normalize a finding file path into a deterministic SARIF artifact URI."""
+    if not path:
+        return "."
+    normalized = _normalize_slash_path(path)
     normalized = _strip_workspace_prefix(normalized, workspace)
+    if normalized in {"", "."}:
+        return "."
+    if _DRIVE_RE.match(normalized):
+        drive = normalized[:2]
+        rest = normalized[2:]
+        return f"file:///{drive}{quote(rest, safe='/._-~')}"
+    if _UNC_RE.match(normalized):
+        return f"file:{quote(normalized, safe='/._-~')}"
+    if normalized.startswith("/"):
+        if workspace:
+            return f"file://{quote(normalized, safe='/._-~')}"
+        normalized = normalized.lstrip("/")
+        if not normalized:
+            return "."
     while normalized.startswith("./"):
         normalized = normalized[2:]
-    while normalized.startswith("/"):
-        normalized = normalized[1:]
     if not normalized:
         return "."
     return quote(normalized, safe="/._-~")
@@ -121,12 +166,10 @@ def _build_result(
     line = finding.line
     has_line = isinstance(line, int) and not isinstance(line, bool) and line >= 1
 
-    physical_location: dict[str, Any] = {
-        "artifactLocation": {
-            "uri": uri,
-            "uriBaseId": "%SRCROOT%",
-        }
-    }
+    artifact_location: dict[str, Any] = {"uri": uri}
+    if not uri.startswith("file:") and uri != ".." and not uri.startswith("../"):
+        artifact_location["uriBaseId"] = "%SRCROOT%"
+    physical_location: dict[str, Any] = {"artifactLocation": artifact_location}
     if has_line:
         physical_location["region"] = {"startLine": line}
 

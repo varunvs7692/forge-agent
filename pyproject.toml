@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "forge-agent"
-version = "0.4.0"
+version = "0.4.1"
 description = "Polyglot Tree-sitter + PageRank RepoMap, bug localization, static security audit, MCP server, and multi-agent coding evaluation pipeline."
 readme = "README.md"
 license = { text = "MIT" }

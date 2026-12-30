@@ -188,26 +188,58 @@ def _has_shell_true_kw(node: ast.Call) -> bool:
     )
 
 
-def _python_ast_suspicious_patterns(tree: ast.AST) -> set[str]:
-    """Detect code-execution suspicious calls via AST, resolving import aliases."""
+def _record_first_line(lines: dict[str, int], label: str, lineno: int) -> None:
+    if lineno >= 1 and (label not in lines or lineno < lines[label]):
+        lines[label] = lineno
+
+
+def _python_ast_suspicious_pattern_lines(tree: ast.AST) -> dict[str, int]:
+    """Detect code-execution suspicious calls via AST with earliest 1-based line numbers."""
     os_mods, sub_mods, os_sys_fns, sub_fns, exec_fns = _collect_suspicious_aliases(tree)
-    found: set[str] = set()
+    found: dict[str, int] = {}
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
         func = node.func
+        lineno = int(getattr(node, "lineno", 0) or 0)
         if isinstance(func, ast.Name):
             if func.id in exec_fns:
-                found.add("dynamic_exec")
+                _record_first_line(found, "dynamic_exec", lineno)
             elif func.id in os_sys_fns:
-                found.add("os_system")
+                _record_first_line(found, "os_system", lineno)
             elif func.id in sub_fns and _has_shell_true_kw(node):
-                found.add("shell_injection_risk")
+                _record_first_line(found, "shell_injection_risk", lineno)
         elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
             if func.value.id in os_mods and func.attr == "system":
-                found.add("os_system")
+                _record_first_line(found, "os_system", lineno)
             elif func.value.id in sub_mods and _has_shell_true_kw(node):
-                found.add("shell_injection_risk")
+                _record_first_line(found, "shell_injection_risk", lineno)
+    return found
+
+
+def find_suspicious_code_pattern_lines(source: str, *, is_python: bool = True) -> dict[str, int]:
+    """Return earliest 1-based line numbers for suspicious security pattern labels in `source`."""
+    ast_tree: ast.AST | None = None
+    if is_python:
+        try:
+            ast_tree = ast.parse(source)
+        except SyntaxError:
+            ast_tree = None
+
+    if ast_tree is None:
+        regex_hits: dict[str, int] = {}
+        for label, pat in SUSPICIOUS_CODE_PATTERNS:
+            match = pat.search(source)
+            if match is not None:
+                regex_hits[label] = source.count("\n", 0, match.start()) + 1
+        return regex_hits
+
+    found = _python_ast_suspicious_pattern_lines(ast_tree)
+    for label, pat in SUSPICIOUS_CODE_PATTERNS:
+        if label == "hardcoded_secret":
+            match = pat.search(source)
+            if match is not None:
+                _record_first_line(found, label, source.count("\n", 0, match.start()) + 1)
     return found
 
 
@@ -220,21 +252,7 @@ def find_suspicious_code_patterns(source: str, *, is_python: bool = True) -> set
     always scanned against raw text. Non-Python or unparseable files fall back
     to regex matching across all rules.
     """
-    ast_tree: ast.AST | None = None
-    if is_python:
-        try:
-            ast_tree = ast.parse(source)
-        except SyntaxError:
-            ast_tree = None
-
-    if ast_tree is None:
-        return {label for label, pat in SUSPICIOUS_CODE_PATTERNS if pat.search(source)}
-
-    found = _python_ast_suspicious_patterns(ast_tree)
-    for label, pat in SUSPICIOUS_CODE_PATTERNS:
-        if label == "hardcoded_secret" and pat.search(source):
-            found.add(label)
-    return found
+    return set(find_suspicious_code_pattern_lines(source, is_python=is_python))
 
 
 def _scan_suspicious_patterns(

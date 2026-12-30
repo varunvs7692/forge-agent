@@ -12,10 +12,13 @@ from forge_agent.core.models import RetrievalMode
 from forge_agent.retrieval.ast_map import IGNORED_DIRS, iter_repo_files
 from forge_agent.retrieval.hybrid_retriever import HybridCodeRetriever
 from forge_agent.retrieval.treesitter_map import build_polyglot_pagerank_map
-from forge_agent.sandbox.ast_critic import detect_ast_antipatterns, max_function_complexity
+from forge_agent.sandbox.ast_critic import (
+    detect_ast_antipattern_lines,
+    max_function_complexity_info,
+)
 from forge_agent.sandbox.guardrails import (
     SUSPICIOUS_CODE_PATTERNS,
-    find_suspicious_code_patterns,
+    find_suspicious_code_pattern_lines,
 )
 
 _TEXT_CODE_SUFFIXES = {".py", ".js", ".jsx", ".ts", ".tsx"}
@@ -114,29 +117,32 @@ def audit_workspace(
             continue
 
         is_py = path.suffix.lower() == ".py"
-        matched_rules = find_suspicious_code_patterns(text, is_python=is_py)
+        matched_lines = find_suspicious_code_pattern_lines(text, is_python=is_py)
         for label, _ in SUSPICIOUS_CODE_PATTERNS:
-            if label in matched_rules and label in _CRITICAL_PATTERNS:
+            if label in matched_lines and label in _CRITICAL_PATTERNS:
                 findings.append(
                     FileAuditFinding(
                         path=rel_str,
                         severity="high",
                         rule=label,
                         detail=f"Matched suspicious security pattern '{label}'",
+                        line=matched_lines[label],
                     )
                 )
 
         if is_py:
-            for issue in detect_ast_antipatterns(text):
+            issue_lines = detect_ast_antipattern_lines(text)
+            for issue in sorted(issue_lines):
                 findings.append(
                     FileAuditFinding(
                         path=rel_str,
                         severity="warn",
                         rule=issue,
                         detail=f"AST anti-pattern detected: {issue}",
+                        line=issue_lines[issue],
                     )
                 )
-            fn_name, cc = max_function_complexity(text)
+            fn_name, cc, fn_line = max_function_complexity_info(text)
             if cc >= complexity_threshold:
                 findings.append(
                     FileAuditFinding(
@@ -146,6 +152,7 @@ def audit_workspace(
                         detail=(
                             f"Function `{fn_name}` McCabe complexity {cc} >= {complexity_threshold}"
                         ),
+                        line=fn_line,
                     )
                 )
 

@@ -469,6 +469,8 @@ def audit_cmd(
     """Audit any repo for secrets, shell injection patterns, AST anti-patterns & hotspots."""
     if json_out and output_format == AuditOutputFormat.SARIF:
         raise typer.BadParameter("Cannot combine --json with --format sarif.")
+    if output is not None and output.exists() and output.is_dir():
+        raise typer.BadParameter(f"--output path is a directory: {output}")
     eff_format = AuditOutputFormat.JSON if json_out else output_format
     report = audit_workspace(workspace=workspace, max_files=max_files, include_tests=include_tests)
     if eff_format == AuditOutputFormat.JSON:
@@ -485,9 +487,12 @@ def audit_cmd(
             _render_audit_table(report, console)
 
     if output is not None:
-        output.parent.mkdir(parents=True, exist_ok=True)
-        normalized = rendered.replace("\r\n", "\n").replace("\r", "\n")
-        output.write_text(normalized + "\n", encoding="utf-8", newline="\n")
+        try:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            normalized = rendered.replace("\r\n", "\n").replace("\r", "\n")
+            output.write_text(normalized + "\n", encoding="utf-8", newline="\n")
+        except OSError as exc:
+            raise typer.BadParameter(f"Cannot write --output file {output}: {exc}") from exc
     elif eff_format != AuditOutputFormat.TABLE:
         typer.echo(rendered)
 
