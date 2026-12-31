@@ -1,3 +1,3 @@
 """Forge Agent: Production multi-agent coding and verification pipeline."""
 
-__version__ = "0.4.1"
+__version__ = "0.4.2"

@@ -9,8 +9,8 @@ authors:
 repository-code: "https://github.com/varunvs7692/forge-agent"
 url: "https://github.com/varunvs7692/forge-agent"
 license: Apache-2.0
-version: "0.4.1"
-date-released: "2026-12-30"
+version: "0.4.2"
+date-released: "2027-01-01"
 keywords:
   - ai-agents
   - mcp-server

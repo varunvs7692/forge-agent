@@ -1,4 +1,4 @@
-# Forge Agent (`v0.4.1`) — Polyglot Code Intelligence CLI, IDE MCP Tool & Coding Pipeline
+# Forge Agent (`v0.4.2`) — Polyglot Code Intelligence CLI, IDE MCP Tool & Coding Pipeline
 
 [![CI](https://github.com/varunvs7692/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/varunvs7692/forge-agent/actions/workflows/ci.yml)
 [![M8ven Score](https://m8ven.ai/badge/mcp/varunvs7692-forge-agent-v44fzw?v=e78ee827d0d5a9381bc8b8521904f58c)](https://m8ven.ai/mcp/varunvs7692-forge-agent-v44fzw?s=readme)
@@ -229,7 +229,7 @@ forge serve --port 8000
 
 ## Attribution, Citation & License
 
-Built and maintained by **Varun Sahu** ([@varunvs7692](https://github.com/varunvs7692)). Licensed under the **[Apache License, Version 2.0](LICENSE)** (see [`NOTICE`](NOTICE) and [`CITATION.cff`](CITATION.cff); earlier releases `<= v0.4.1` were distributed under MIT).
+Built and maintained by **Varun Sahu** ([@varunvs7692](https://github.com/varunvs7692)). Licensed under the **[Apache License, Version 2.0](LICENSE)** (see [`NOTICE`](NOTICE) and [`CITATION.cff`](CITATION.cff); earlier releases `<= v0.4.1` were distributed under MIT, and `>= v0.4.2` are licensed under Apache-2.0).
 
 If Forge Agent helps your team or research, please keep attribution intact and feel free to embed this optional badge:
 
@@ -241,8 +241,8 @@ If Forge Agent helps your team or research, please keep attribution intact and f
 @software{sahu2026forgeagent,
   author  = {Sahu, Varun},
   title   = {Forge Agent},
-  year    = {2026},
-  version = {0.4.1},
+  year    = {2026--2027},
+  version = {0.4.2},
   url     = {https://github.com/varunvs7692/forge-agent}
 }
 ```
