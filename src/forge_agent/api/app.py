@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import shutil
 import tempfile
 import uuid
@@ -72,16 +73,24 @@ def _resolve_confined_dir(raw_path: str, allowed_root: Path) -> Path:
         if pat in normalized:
             raise HTTPException(status_code=403, detail=f"Blocked sensitive path pattern: {pat}")
 
-    root = allowed_root.resolve()
+    root_real = os.path.realpath(str(allowed_root))
+    root_prefix = root_real if root_real.endswith(os.sep) else root_real + os.sep
     try:
-        p = Path(raw_path).expanduser()
-        candidate = p.resolve() if p.is_absolute() else (root / p).resolve()
+        expanded = os.path.expanduser(raw_path)
+        joined = expanded if os.path.isabs(expanded) else os.path.join(root_real, expanded)
+        candidate_real = os.path.realpath(joined)
     except (OSError, ValueError) as exc:
         raise HTTPException(
             status_code=400, detail=f"Invalid workspace directory: {raw_path}"
         ) from exc
+    if candidate_real != root_real and not candidate_real.startswith(root_prefix):
+        raise HTTPException(
+            status_code=403,
+            detail="Path escapes allowed workspace root.",
+        )
+    candidate = Path(candidate_real)
     try:
-        rel = candidate.relative_to(root)
+        rel = candidate.relative_to(Path(root_real))
     except ValueError as exc:
         raise HTTPException(
             status_code=403,

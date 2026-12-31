@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+title: "Forge Agent"
+message: "If you use Forge Agent in your product, CI pipeline, or research, please cite it using this metadata."
+type: software
+authors:
+  - family-names: Sahu
+    given-names: Varun
+    email: varunvs7692@gmail.com
+repository-code: "https://github.com/varunvs7692/forge-agent"
+url: "https://github.com/varunvs7692/forge-agent"
+license: Apache-2.0
+version: "0.4.1"
+date-released: "2026-12-30"
+keywords:
+  - ai-agents
+  - mcp-server
+  - tree-sitter
+  - code-intelligence
+  - swe-bench
+  - sarif

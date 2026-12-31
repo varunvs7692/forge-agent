@@ -226,3 +226,25 @@ forge serve --port 8000
 | `LocalWorktreeSandbox` process-level hygiene (isolated temp copy, scrubbed secret env vars, allowlisted commands, timeouts) and `SecBench` (**10/10** authored guardrail probes blocked). | Container/kernel isolation (`DockerSandbox` `--network=none` / `--cap-drop=ALL` was unit-tested via argv construction, not run against a live Docker daemon or Jaeger OTLP collector), or defense against an external red-team / prompt-injection suite. |
 | Real polyglot `tree-sitter` + PageRank RepoMap (`forge repo-map .` -> `66 files / 592 cross-file edges`) and real cloned `pallets/flask` localization (`100% R@5`, `0.528 MRR`, `n=6`). | Generalization of localization accuracy across diverse languages/repositories beyond the 6 cloned `pallets/flask` issues. |
 | Standalone `forge` CLI (`locate`, `audit --strict`, `mcp-config`), reusable [`action.yml`](action.yml) PR Auditor, 7-tool MCP server with optional `FORGE_MCP_ROOT` / `FORGE_WORKSPACE_ROOT` confinement and symlink checks, Bearer auth, rate limiting, and `/metrics`. | Live GitHub Actions CI passes on [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (`ruff`, `mypy --strict`, `pytest -m "not slow"`, `forge ablate --limit 4`, 0 annotations); external third-party PR usage of `action.yml` is not yet benchmarked. |
+
+## Attribution, Citation & License
+
+Built and maintained by **Varun Sahu** ([@varunvs7692](https://github.com/varunvs7692)). Licensed under the **[Apache License, Version 2.0](LICENSE)** (see [`NOTICE`](NOTICE) and [`CITATION.cff`](CITATION.cff); earlier releases `<= v0.4.1` were distributed under MIT).
+
+If Forge Agent helps your team or research, please keep attribution intact and feel free to embed this optional badge:
+
+```markdown
+[![Powered by Forge Agent](https://img.shields.io/badge/powered%20by-Forge%20Agent-0ea5e9)](https://github.com/varunvs7692/forge-agent)
+```
+
+```bibtex
+@software{sahu2026forgeagent,
+  author  = {Sahu, Varun},
+  title   = {Forge Agent},
+  year    = {2026},
+  version = {0.4.1},
+  url     = {https://github.com/varunvs7692/forge-agent}
+}
+```
+
+Contributions are welcome — see [`CONTRIBUTING.md`](CONTRIBUTING.md), [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md), and [`SECURITY.md`](SECURITY.md).

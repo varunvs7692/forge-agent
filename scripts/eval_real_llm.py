@@ -8,6 +8,7 @@ import os
 import time
 from collections import Counter
 from pathlib import Path
+from urllib.parse import urlparse
 
 import numpy as np
 import torch
@@ -26,6 +27,10 @@ from forge_agent.evals.tasks import get_builtin_tasks
 from forge_agent.providers.base import LLMProvider, ProviderTransientError
 from forge_agent.providers.factory import build_provider
 from forge_agent.sandbox.runner import build_sandbox
+
+
+def _is_gemini_endpoint(base_url: str) -> bool:
+    return (urlparse(base_url).hostname or "").lower() == "generativelanguage.googleapis.com"
 
 
 class _EvalProviderWrapper(LLMProvider):
@@ -284,7 +289,7 @@ def main() -> None:
             f"| `{tid}` | {solved_t}/{len(runs)} | {mean_tok_t} | {p50_t} | `{top_fail}` |"
         )
 
-    is_gemini = "generativelanguage.googleapis.com" in args.base_url
+    is_gemini = _is_gemini_endpoint(args.base_url)
     lines.extend(
         [
             "",
