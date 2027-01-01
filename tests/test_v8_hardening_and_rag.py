@@ -240,7 +240,7 @@ async def test_sse_unknown_historical_error_and_bounds(tmp_path: Path) -> None:
                 [],
             )
 
-        with patch("forge_agent.api.app.run_workspace_task", side_effect=_fake_crash):
+        with patch("forge_agent.api.state.run_workspace_task", side_effect=_fake_crash):
             started = await client.post("/api/runs", json={"task_id": "task_08_currency_ledger"})
             crash_id = started.json()["run_id"]
             crash_sse = await asyncio.wait_for(
@@ -346,7 +346,7 @@ async def test_sse_concurrent_caps_backpressure_and_cancellation(tmp_path: Path)
         await asyncio.wait_for(status_ready.wait(), timeout=2.0)
         return status_holder["code"], chunks, disconnect, task
 
-    with patch("forge_agent.api.app.run_workspace_task", side_effect=_paused_task):
+    with patch("forge_agent.api.state.run_workspace_task", side_effect=_paused_task):
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             # 1) Per-run cap: 16 concurrent SSE subscribers accepted, 17th returns 429

@@ -8,7 +8,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server import MCPServer
 
 from forge_agent import __version__
 from forge_agent.core.models import RetrievalMode
@@ -281,9 +281,9 @@ async def _run_verify_patch(
     )
 
 
-def build_mcp_server() -> FastMCP:
-    """Create a FastMCP server exposing Forge Agent's code intelligence and sandbox tools."""
-    mcp = FastMCP(
+def build_mcp_server() -> MCPServer:
+    """Create an MCPServer exposing Forge Agent's code intelligence and sandbox tools."""
+    mcp = MCPServer(
         f"forge-agent v{__version__}",
         instructions=(
             "Polyglot Tree-sitter + PageRank RepoMap, hybrid BM25/neural search, static "

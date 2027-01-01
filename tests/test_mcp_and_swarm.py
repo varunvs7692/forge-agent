@@ -15,6 +15,9 @@ from forge_agent.mcp_server import build_mcp_server
 
 
 def _extract_mcp_text(result: object) -> str:
+    content = getattr(result, "content", None)
+    if isinstance(content, list) and content:
+        return str(content[0].text)
     if isinstance(result, tuple):
         content_list = result[0]
         return str(content_list[0].text)

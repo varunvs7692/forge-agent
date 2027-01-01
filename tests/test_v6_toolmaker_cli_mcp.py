@@ -19,6 +19,9 @@ from forge_agent.toolkit import (
 
 
 def _extract_mcp_text(result: object) -> str:
+    content = getattr(result, "content", None)
+    if isinstance(content, list) and content:
+        return str(getattr(content[0], "text", content[0]))
     if isinstance(result, tuple):
         content_list = result[0]
         return str(content_list[0].text)

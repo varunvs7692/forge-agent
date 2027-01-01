@@ -20,6 +20,7 @@ from rich.table import Table
 
 from forge_agent import __version__
 from forge_agent.agents.orchestrator import run_benchmark_task, run_workspace_task
+from forge_agent.cli_research import register_research_commands
 from forge_agent.core.config import ForgeSettings, get_settings
 from forge_agent.core.models import AgentMode, ApprovalDecision, ApprovalRequest, RetrievalMode
 from forge_agent.evals.retrieval_eval import evaluate_code_retrieval
@@ -32,16 +33,6 @@ from forge_agent.evals.swebench import (
 )
 from forge_agent.evals.tasks import get_builtin_tasks
 from forge_agent.observability.store import TelemetryStore
-from forge_agent.research import (
-    PersistentReflexionMemory,
-    evaluate_verifier_ablation,
-    evaluate_verifier_heldout,
-    export_flywheel_trajectories,
-    generate_candidate_dataset,
-    run_memory_ablation,
-    run_test_time_scaling_study,
-    save_research_section,
-)
 from forge_agent.retrieval.treesitter_map import build_polyglot_pagerank_map
 from forge_agent.sandbox.hitl import ApprovalBroker, ApprovalPolicy
 from forge_agent.sandbox.sarif import render_sarif_json
@@ -446,6 +437,46 @@ def _render_audit_table(report: WorkspaceAuditReport, target_console: Console) -
         target_console.print(table)
 
 
+def _write_lf_report(path: Path, rendered: str, flag_name: str) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        normalized = rendered.replace("\r\n", "\n").replace("\r", "\n")
+        path.write_text(normalized + "\n", encoding="utf-8", newline="\n")
+    except OSError as exc:
+        raise typer.BadParameter(f"Cannot write {flag_name} file {path}: {exc}") from exc
+
+
+def _validate_audit_args(
+    json_out: bool,
+    output_format: AuditOutputFormat,
+    output: Path | None,
+    sarif_output: Path | None,
+) -> AuditOutputFormat:
+    if json_out and output_format == AuditOutputFormat.SARIF:
+        raise typer.BadParameter("Cannot combine --json with --format sarif.")
+    for flag_name, path in (("--output", output), ("--sarif-output", sarif_output)):
+        if path is not None and path.exists() and path.is_dir():
+            raise typer.BadParameter(f"{flag_name} path is a directory: {path}")
+    return AuditOutputFormat.JSON if json_out else output_format
+
+
+def _format_audit_report(
+    report: WorkspaceAuditReport,
+    eff_format: AuditOutputFormat,
+    output: Path | None,
+) -> str:
+    if eff_format == AuditOutputFormat.JSON:
+        return report.model_dump_json(indent=2)
+    if eff_format == AuditOutputFormat.SARIF:
+        return render_sarif_json(report, indent=2)
+    if output is not None:
+        buf = io.StringIO()
+        _render_audit_table(report, Console(file=buf, no_color=True, width=120))
+        return buf.getvalue().rstrip("\r\n")
+    _render_audit_table(report, console)
+    return ""
+
+
 @app.command("audit")
 def audit_cmd(
     workspace: Annotated[Path, typer.Argument(help="Repository path to audit.")] = Path("."),
@@ -465,34 +496,29 @@ def audit_cmd(
         Path | None,
         typer.Option("--output", help="Write audit report to a file (UTF-8, LF)."),
     ] = None,
+    sarif_output: Annotated[
+        Path | None,
+        typer.Option(
+            "--sarif-output",
+            help="Also write a SARIF v2.1.0 report from the same audit pass (UTF-8, LF).",
+        ),
+    ] = None,
 ) -> None:
     """Audit any repo for secrets, shell injection patterns, AST anti-patterns & hotspots."""
-    if json_out and output_format == AuditOutputFormat.SARIF:
-        raise typer.BadParameter("Cannot combine --json with --format sarif.")
-    if output is not None and output.exists() and output.is_dir():
-        raise typer.BadParameter(f"--output path is a directory: {output}")
-    eff_format = AuditOutputFormat.JSON if json_out else output_format
+    eff_format = _validate_audit_args(json_out, output_format, output, sarif_output)
     report = audit_workspace(workspace=workspace, max_files=max_files, include_tests=include_tests)
-    if eff_format == AuditOutputFormat.JSON:
-        rendered = report.model_dump_json(indent=2)
-    elif eff_format == AuditOutputFormat.SARIF:
-        rendered = render_sarif_json(report, indent=2)
-    else:
-        if output is not None:
-            buf = io.StringIO()
-            _render_audit_table(report, Console(file=buf, no_color=True, width=120))
-            rendered = buf.getvalue().rstrip("\r\n")
-        else:
-            rendered = ""
-            _render_audit_table(report, console)
+    rendered = _format_audit_report(report, eff_format, output)
+
+    if sarif_output is not None:
+        sarif_rendered = (
+            rendered
+            if eff_format == AuditOutputFormat.SARIF
+            else render_sarif_json(report, indent=2)
+        )
+        _write_lf_report(sarif_output, sarif_rendered, "--sarif-output")
 
     if output is not None:
-        try:
-            output.parent.mkdir(parents=True, exist_ok=True)
-            normalized = rendered.replace("\r\n", "\n").replace("\r", "\n")
-            output.write_text(normalized + "\n", encoding="utf-8", newline="\n")
-        except OSError as exc:
-            raise typer.BadParameter(f"Cannot write --output file {output}: {exc}") from exc
+        _write_lf_report(output, rendered, "--output")
     elif eff_format != AuditOutputFormat.TABLE:
         typer.echo(rendered)
 
@@ -525,138 +551,7 @@ def mcp() -> None:
     run_mcp()
 
 
-@app.command("research-scaling")
-def research_scaling_cmd(
-    limit: Annotated[int, typer.Option(help="Tasks for architectural scaling.")] = 12,
-    neural: Annotated[
-        bool,
-        typer.Option("--neural", help="Also run stochastic SmolLM2-135M pass@k rollouts."),
-    ] = False,
-    neural_limit: Annotated[int, typer.Option(help="Tasks for stochastic neural pass@k.")] = 4,
-    neural_samples: Annotated[int, typer.Option(help="Rollout count N per task.")] = 4,
-    json_out: Annotated[bool, typer.Option("--json", help="Print JSON report.")] = False,
-) -> None:
-    """Measure test-time compute scaling curves (architectural + optional SmolLM2 pass@k)."""
-    cfg = get_settings()
-    tasks = get_builtin_tasks()[:limit]
-    report = asyncio.run(
-        run_test_time_scaling_study(
-            tasks=tasks,
-            settings=cfg,
-            include_neural=neural,
-            neural_tasks_limit=neural_limit,
-            neural_samples=neural_samples,
-        )
-    )
-    save_research_section(cfg.db_path, "scaling", report.model_dump(mode="json"))
-    if json_out:
-        typer.echo(report.model_dump_json(indent=2))
-        return
-    table = Table(title="Test-Time Compute Scaling Curve (Architecture)")
-    table.add_column("Arm")
-    table.add_column("Budget", justify="right")
-    table.add_column("Pass Rate", justify="right")
-    table.add_column("Mean Tokens", justify="right")
-    table.add_column("p50 Latency ms", justify="right")
-    for pt in report.architecture_curve:
-        table.add_row(
-            pt.arm_name,
-            str(pt.rollout_budget),
-            f"{pt.pass_rate:.1%}",
-            f"{pt.mean_tokens:.1f}",
-            f"{pt.p50_latency_ms:.1f}",
-        )
-    console.print(table)
-    if report.neural_pass_at_k_curve:
-        ntable = Table(title=f"Neural Scaling ({report.neural_model})")
-        ntable.add_column("k", justify="right")
-        ntable.add_column("Unbiased pass@k", justify="right")
-        ntable.add_column("Mean Tokens", justify="right")
-        ntable.add_column("Mean Latency ms", justify="right")
-        for npt in report.neural_pass_at_k_curve:
-            ntable.add_row(
-                str(npt.k),
-                f"{npt.mean_pass_at_k:.1%}",
-                f"{npt.mean_tokens_spent:.1f}",
-                f"{npt.mean_latency_ms:.1f}",
-            )
-        console.print(ntable)
-
-
-@app.command("verifier-eval")
-def verifier_eval_cmd(
-    train_count: Annotated[int, typer.Option(help="Number of training tasks (disjoint).")] = 8,
-    json_out: Annotated[bool, typer.Option("--json", help="Print JSON report.")] = False,
-) -> None:
-    """Train & evaluate Zero-Execution Learned Patch Verifier with strict task-ID holdout."""
-    cfg = get_settings()
-    tasks = get_builtin_tasks()
-    samples = asyncio.run(generate_candidate_dataset(tasks=tasks, settings=cfg))
-    split = max(2, min(len(tasks) - 1, train_count))
-    train_ids = {t.task_id for t in tasks[:split]}
-    test_ids = {t.task_id for t in tasks[split:]}
-    report = evaluate_verifier_heldout(samples, train_ids, test_ids)
-    ablation = evaluate_verifier_ablation(samples, train_ids, test_ids)
-    save_research_section(cfg.db_path, "verifier", report.model_dump(mode="json"))
-    save_research_section(
-        cfg.db_path,
-        "verifier_ablation",
-        {k: v.model_dump(mode="json") for k, v in ablation.items()},
-    )
-    if json_out:
-        payload = {k: v.model_dump(mode="json") for k, v in ablation.items()}
-        typer.echo(json.dumps(payload, indent=2))
-        return
-    for k, rep in ablation.items():
-        console.print(
-            f"[green]{k:6s} ROC-AUC={rep.roc_auc:.4f}[/green] | "
-            f"Brier={rep.brier_score:.4f} ECE={rep.ece_5bin:.4f} | "
-            f"[cyan]Top-1={rep.top1_selection_pass_rate:.1%}[/cyan] "
-            f"(Rand={rep.random_baseline_pass_rate:.1%}, Oracle={rep.oracle_pass_rate:.1%})"
-        )
-
-
-@app.command("memory-eval")
-def memory_eval_cmd(
-    limit: Annotated[int, typer.Option(help="Tasks for paired memory ablation.")] = 12,
-    json_out: Annotated[bool, typer.Option("--json", help="Print JSON report.")] = False,
-) -> None:
-    """Run paired Reflexion memory ablation (memory OFF vs cross-task TF-IDF memory ON)."""
-    cfg = get_settings()
-    tasks = get_builtin_tasks()[:limit]
-    memory = PersistentReflexionMemory(cfg.db_path)
-    report = asyncio.run(run_memory_ablation(tasks=tasks, memory=memory, settings=cfg))
-    save_research_section(cfg.db_path, "memory", report.model_dump(mode="json"))
-    if json_out:
-        typer.echo(report.model_dump_json(indent=2))
-        return
-    console.print(
-        f"[cyan]Lessons:[/cyan] {report.lessons_stored} | "
-        f"OFF pass={report.memory_off_pass_rate:.1%} ({report.memory_off_mean_tokens:.1f} tok) | "
-        f"ON pass={report.memory_on_pass_rate:.1%} ({report.memory_on_mean_tokens:.1f} tok) | "
-        f"sim={report.mean_retrieved_similarity:.3f}"
-    )
-
-
-@app.command("export-flywheel")
-def export_flywheel_cmd(
-    out: Annotated[Path, typer.Option(help="Destination JSONL path.")] = Path(
-        ".forge/flywheel_trajectories.jsonl"
-    ),
-    json_out: Annotated[bool, typer.Option("--json", help="Print JSON report.")] = False,
-) -> None:
-    """Export rejection-sampled passing trajectories with disjoint heldout split."""
-    cfg = get_settings()
-    tasks = get_builtin_tasks()
-    report = asyncio.run(export_flywheel_trajectories(tasks=tasks, output_path=out, settings=cfg))
-    save_research_section(cfg.db_path, "flywheel", report.model_dump(mode="json"))
-    if json_out:
-        typer.echo(report.model_dump_json(indent=2))
-        return
-    console.print(
-        f"[green]Exported {report.train_resolved_exported}/{report.train_tasks} train trajectories "
-        f"& {report.eval_heldout_tasks} held-out eval tasks to {report.output_path}[/green]"
-    )
+register_research_commands(app, console)
 
 
 @app.command()

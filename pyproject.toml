@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "forge-agent"
-version = "0.4.2"
+version = "0.5.0"
 description = "Polyglot Tree-sitter + PageRank RepoMap, bug localization, static security audit, MCP server, and multi-agent coding evaluation pipeline."
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -42,7 +42,7 @@ dependencies = [
     "opentelemetry-api>=1.28.0",
     "opentelemetry-sdk>=1.28.0",
     "sse-starlette>=2.1.0",
-    "mcp>=1.0.0,<2.0.0",
+    "mcp>=2.0.0,<3.0.0",
     "tree-sitter>=0.23.0",
     "tree-sitter-python>=0.23.0",
     "tree-sitter-javascript>=0.23.0",

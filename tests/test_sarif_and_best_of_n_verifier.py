@@ -341,11 +341,102 @@ def test_action_yml_exposes_sarif_output_contract() -> None:
     action_text = (ROOT / "action.yml").read_text(encoding="utf-8")
     assert "sarif-output:" in action_text
     assert "FORGE_SARIF_OUTPUT: ${{ inputs.sarif-output }}" in action_text
-    assert 'forge audit "${BASE_ARGS[@]}" --format sarif --output "${FORGE_SARIF_OUTPUT}"' in (
-        action_text
-    )
+    assert 'AUDIT_ARGS+=("--sarif-output" "${FORGE_SARIF_OUTPUT}")' in action_text
+    assert action_text.count('forge audit "${') == 1
+    assert 'forge audit "${AUDIT_ARGS[@]}" > "${RUNNER_TEMP}/forge_audit.json"' in action_text
     assert "value: ${{ steps.audit.outputs.sarif_output }}" in action_text
     assert "printf 'sarif_output=%s\\n' \"${SARIF_OUT}\" >> \"${GITHUB_OUTPUT}\"" in action_text
+
+
+def test_cli_audit_single_pass_json_and_sarif_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import forge_agent.cli as cli_mod
+    from forge_agent.toolkit import audit_workspace as real_audit
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "bad.py").write_text(
+        "import os\ndef run(cmd: str) -> None:\n    os.system(cmd)\n",
+        encoding="utf-8",
+    )
+    calls = 0
+
+    def _spy_audit(*args: Any, **kwargs: Any) -> WorkspaceAuditReport:
+        nonlocal calls
+        calls += 1
+        return real_audit(*args, **kwargs)
+
+    monkeypatch.setattr(cli_mod, "audit_workspace", _spy_audit)
+    runner = CliRunner()
+
+    sarif_file = tmp_path / "out" / "single.sarif"
+    res = runner.invoke(
+        app,
+        ["audit", str(repo), "--json", "--sarif-output", str(sarif_file)],
+    )
+    assert res.exit_code == 0, res.output
+    assert calls == 1
+    json_payload = json.loads(res.stdout)
+    assert json_payload["high_risk_count"] >= 1
+    raw = sarif_file.read_bytes()
+    assert b"\r\n" not in raw
+    assert raw.endswith(b"\n")
+    sarif_payload = json.loads(raw.decode("utf-8"))
+    assert sarif_payload["version"] == "2.1.0"
+    assert sarif_payload["runs"][0]["results"][0]["ruleId"] == "forge/os_system"
+
+    res_dir = runner.invoke(
+        app,
+        ["audit", str(repo), "--json", "--sarif-output", str(tmp_path)],
+    )
+    assert res_dir.exit_code == 2
+    plain_err = " ".join(re.sub(r"\x1b\[[0-9;]*m", "", res_dir.output).split())
+    assert "directory" in plain_err
+
+
+@pytest.mark.asyncio
+async def test_best_of_n_without_verifier_prefers_resolved_patch_over_2000_lines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "app.py").write_text("x = 0\n", encoding="utf-8")
+    large_body = "\n".join(f"y_{i} = {i}" for i in range(2100))
+
+    async def _fake_multi_agent(**kwargs: Any) -> AgentExecutionOutcome:
+        tools = kwargs["tools"]
+        ret_mode: RetrievalMode = kwargs["retrieval_mode"]
+        target = tools.workspace / "app.py"
+        old_code = target.read_text(encoding="utf-8")
+        if ret_mode == RetrievalMode.HYBRID_RRF:
+            target.write_text("# failing_small\n", encoding="utf-8")
+        else:
+            target.write_text(f"# passing_large\n{large_body}\n", encoding="utf-8")
+        tools.modified_files.add("app.py")
+        tools.original_snapshots["app.py"] = old_code
+        return AgentExecutionOutcome(
+            summary=ret_mode.value,
+            usage=TokenUsage(prompt_tokens=2, completion_tokens=2),
+            cost_usd=0.01,
+            steps=1,
+            repairs=0,
+            failure_mode=FailureMode.NONE,
+        )
+
+    monkeypatch.setattr(best_of_n, "run_multi_agent", _fake_multi_agent)
+    out, files, _diff = await best_of_n.run_best_of_n_swarm(
+        workspace=tmp_path,
+        issue_description="Fix x with large patch",
+        test_command="pytest -q",
+        provider=_NoopProvider(),
+        sandbox=_FixedSandbox({"failing_small": False, "passing_large": True}),
+        tracer=RunTracer(run_id="bon_large_no_ver"),
+        cfg=ForgeSettings(db_path=tmp_path / "large.db"),
+        n_candidates=2,
+        verifier=None,
+    )
+    assert out.failure_mode == FailureMode.NONE
+    assert files == ["app.py"]
+    assert "passing_large" in (tmp_path / "app.py").read_text(encoding="utf-8")
 
 
 @pytest.mark.asyncio

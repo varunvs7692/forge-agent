@@ -4,6 +4,16 @@ All notable changes to **Forge Agent** are documented in this file based on tagg
 
 ## [Unreleased]
 
+## [0.5.0] - 2027-01-02
+
+### Changed
+- Migrated `forge_agent.mcp_server` from `mcp.server.fastmcp.FastMCP` (`mcp<2`) to `mcp.server.MCPServer` (`mcp>=2.0.0,<3.0.0`) with `CallToolResult` test extraction compatibility.
+- Added single-pass `--sarif-output <path>` option to `forge audit` and updated `action.yml` to invoke `forge audit` once when both JSON summary and SARIF output are requested.
+- Split `src/forge_agent/api/app.py` into `api/schemas.py`, `api/state.py`, and `api/app.py` (with full symbol re-exports) and extracted research CLI subcommands into `cli_research.py`.
+
+### Fixed
+- Ordered `best_of_n` candidate selection by `(results[i].resolved, results[i].score)` when `verifier is None` so passing patches with `>2000` changed lines always outrank failing patches.
+
 ## [0.4.2] - 2027-01-01
 
 ### Changed

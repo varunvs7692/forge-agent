@@ -87,17 +87,17 @@ runs:
           BASE_ARGS+=("--include-tests")
         fi
 
-        forge audit "${BASE_ARGS[@]}" --json > "${RUNNER_TEMP}/forge_audit.json"
-
+        AUDIT_ARGS=("${BASE_ARGS[@]}" "--json")
         SARIF_OUT=""
         if [ -n "${FORGE_SARIF_OUTPUT}" ]; then
           if [[ "${FORGE_SARIF_OUTPUT}" == *$'\n'* || "${FORGE_SARIF_OUTPUT}" == *$'\r'* ]]; then
             echo "::error::sarif-output must not contain newlines."
             exit 1
           fi
-          forge audit "${BASE_ARGS[@]}" --format sarif --output "${FORGE_SARIF_OUTPUT}"
+          AUDIT_ARGS+=("--sarif-output" "${FORGE_SARIF_OUTPUT}")
           SARIF_OUT="${FORGE_SARIF_OUTPUT}"
         fi
+        forge audit "${AUDIT_ARGS[@]}" > "${RUNNER_TEMP}/forge_audit.json"
         printf 'sarif_output=%s\n' "${SARIF_OUT}" >> "${GITHUB_OUTPUT}"
 
         python - <<'PY'

@@ -93,7 +93,7 @@ def _select_winner(
     verifier: LearnedPatchVerifier | None,
 ) -> tuple[int, float, list[float] | None]:
     if verifier is None:
-        winner_idx = max(range(len(results)), key=lambda i: results[i].score)
+        winner_idx = max(range(len(results)), key=lambda i: (results[i].resolved, results[i].score))
         return winner_idx, results[winner_idx].score, None
 
     before_files, after_snapshots = _snapshot_candidate_files(workspace, results)
