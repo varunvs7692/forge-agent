@@ -21,7 +21,7 @@ jobs:
       - name: Lint with ruff
         run: ruff check src tests
       - name: Typecheck with mypy
-        run: mypy src
+        run: mypy src tests
       - name: Run fast CI pytest suite
         run: pytest -m "not slow" -q --cov=forge_agent --cov-report=term-missing
       - name: Smoke test 4-arm ablation benchmark
