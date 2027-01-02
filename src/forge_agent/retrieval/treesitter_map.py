@@ -1,4 +1,4 @@
-"""Polyglot Tree-sitter CST/AST parser + NetworkX PageRank RepoMap (Python, JS, TS/TSX)."""
+"""Polyglot Tree-sitter CST/AST parser + PageRank RepoMap (Python/JS/TS/Go/Rust/Java)."""
 
 from __future__ import annotations
 
@@ -7,8 +7,11 @@ from pathlib import Path
 from typing import Any
 
 import networkx as nx
+import tree_sitter_go as tsgo
+import tree_sitter_java as tsjava
 import tree_sitter_javascript as tsjs
 import tree_sitter_python as tspython
+import tree_sitter_rust as tsrust
 import tree_sitter_typescript as tsts
 from tree_sitter import Language, Node, Parser
 
@@ -18,6 +21,9 @@ _PY_LANG = Language(tspython.language())
 _JS_LANG = Language(tsjs.language())
 _TS_LANG = Language(tsts.language_typescript())
 _TSX_LANG = Language(tsts.language_tsx())
+_GO_LANG = Language(tsgo.language())
+_RUST_LANG = Language(tsrust.language())
+_JAVA_LANG = Language(tsjava.language())
 
 _LANG_BY_SUFFIX: dict[str, tuple[str, Language]] = {
     ".py": ("python", _PY_LANG),
@@ -25,6 +31,9 @@ _LANG_BY_SUFFIX: dict[str, tuple[str, Language]] = {
     ".jsx": ("javascript", _JS_LANG),
     ".ts": ("typescript", _TS_LANG),
     ".tsx": ("tsx", _TSX_LANG),
+    ".go": ("go", _GO_LANG),
+    ".rs": ("rust", _RUST_LANG),
+    ".java": ("java", _JAVA_LANG),
 }
 
 _DEF_NODE_TYPES = {
@@ -37,12 +46,33 @@ _DEF_NODE_TYPES = {
     "interface_declaration",
     "type_alias_declaration",
     "lexical_declaration",
+    # Go
+    "method_declaration",
+    "type_spec",
+    # Rust
+    "function_item",
+    "struct_item",
+    "enum_item",
+    "trait_item",
+    "type_item",
+    "mod_item",
+    # Java (shares class_declaration, interface_declaration, method_declaration)
+    "enum_declaration",
+    "record_declaration",
+    "constructor_declaration",
+}
+
+_IDENT_NODE_TYPES = {
+    "identifier",
+    "property_identifier",
+    "type_identifier",
+    "field_identifier",
 }
 
 
 @dataclass(frozen=True)
 class PolyglotSymbol:
-    """Symbol definition parsed via Tree-sitter across Python/JS/TS files."""
+    """Symbol definition parsed via Tree-sitter across Python/JS/TS/Go/Rust/Java files."""
 
     name: str
     kind: str
@@ -76,7 +106,7 @@ def _extract_name(node: Node, src: bytes) -> str:
     if name_child is not None:
         return src[name_child.start_byte : name_child.end_byte].decode("utf-8", errors="ignore")
     for ch in node.children:
-        if ch.type in {"identifier", "property_identifier", "type_identifier"}:
+        if ch.type in _IDENT_NODE_TYPES:
             return src[ch.start_byte : ch.end_byte].decode("utf-8", errors="ignore")
         if ch.type == "variable_declarator":
             inner = ch.child_by_field_name("name")
@@ -110,7 +140,7 @@ def _extract_file_symbols(
                     )
                 )
                 symbol_owners.setdefault(sym_name, set()).add(rel)
-        elif node.type in {"identifier", "property_identifier", "type_identifier"}:
+        elif node.type in _IDENT_NODE_TYPES:
             ident = raw[node.start_byte : node.end_byte].decode("utf-8", errors="ignore")
             if len(ident) >= 2:
                 idents.append(ident)
@@ -132,7 +162,7 @@ def _build_dependency_edges(
 
 
 def build_polyglot_pagerank_map(workspace: Path) -> PolyglotRepoMap:
-    """Parse Python, JS, and TS/TSX files via Tree-sitter and rank centrality with PageRank."""
+    """Parse Python, JS, TS/TSX, Go, Rust, and Java files via Tree-sitter and rank with PageRank."""
     ws = workspace.resolve()
     parsers: dict[str, Parser] = {
         lang_name: Parser(lang) for lang_name, lang in set(_LANG_BY_SUFFIX.values())

@@ -61,3 +61,36 @@ jobs:
           assert len(data["runs"]) == 1
           assert data["runs"][0]["results"] == []
           PY
+      - name: Run Forge Agent PR Auditor action on non-empty SARIF fixture
+        id: dogfood_sarif
+        uses: ./
+        with:
+          path: tests/fixtures/sarif_sample
+          strict: 'false'
+          max-files: '20'
+          include-tests: 'true'
+          comment-pr: 'false'
+          sarif-output: ${{ runner.temp }}/nonempty_audit.sarif
+      - name: Assert non-empty SARIF ingestion contract
+        shell: bash
+        env:
+          HIGH: ${{ steps.dogfood_sarif.outputs.high-risk-count }}
+          SARIF_PATH: ${{ steps.dogfood_sarif.outputs.sarif-output }}
+        run: |
+          test "${HIGH}" -gt 0
+          test -s "${SARIF_PATH}"
+          python - <<'PY'
+          import json, os, pathlib
+          data = json.loads(pathlib.Path(os.environ["SARIF_PATH"]).read_text(encoding="utf-8"))
+          assert data["version"] == "2.1.0"
+          assert len(data["runs"]) == 1
+          run = data["runs"][0]
+          rules = run["tool"]["driver"]["rules"]
+          results = run["results"]
+          assert len(rules) > 0
+          assert len(results) > 0
+          for res in results:
+              idx = res["ruleIndex"]
+              assert 0 <= idx < len(rules)
+              assert rules[idx]["id"] == res["ruleId"]
+          PY

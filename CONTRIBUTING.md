@@ -13,14 +13,26 @@ pip install -e ".[dev]"
 
 ## Verification Checklist
 
-Run these checks before opening a pull request:
+Run these checks before opening a pull request (using `PYTHONDONTWRITEBYTECODE=1` and a temporary mypy cache directory to keep the working tree clean):
 
 ```bash
-ruff check --no-cache src tests
-mypy --no-incremental --cache-dir=NUL src tests
-pytest -m "not slow" -q
+PYTHONDONTWRITEBYTECODE=1 ruff check --no-cache src tests
+# Linux/macOS:
+mypy --no-incremental --cache-dir=/tmp/mypy_forge src tests
+# Windows PowerShell:
+# mypy --no-incremental --cache-dir="$env:TEMP\mypy_forge" src tests
+PYTHONDONTWRITEBYTECODE=1 pytest -m "not slow" -p no:cacheprovider -q
 forge audit src --strict
 ```
+
+## Good First Issues
+
+Looking for a first contribution? These scoped starter tasks are ready to pick up using the [Good First Issue](.github/ISSUE_TEMPLATE/good_first_issue.yml) template:
+
+1. **Additional Tree-sitter language grammars** — Add C/C++, C#, or Ruby parsers in `src/forge_agent/retrieval/treesitter_map.py`, `_TEXT_CODE_SUFFIXES` in `toolkit.py`, and `allowed_suffixes` in `hybrid_retriever.py` with unit tests.
+2. **SARIF rule metadata enrichment** — Expand `_RULE_DESCRIPTIONS` and help URIs in `src/forge_agent/sandbox/sarif.py` with remediation guidance for each audit rule.
+3. **MCP client config targets** — Add new IDE/editor targets (e.g., Windsurf, Zed, Cline) to `generate_mcp_client_config()` in `src/forge_agent/toolkit.py`.
+4. **New sandbox security probes** — Add adversarial path/command/AST bypass scenarios to `src/forge_agent/evals/security_eval.py` (`SecBench`).
 
 ## Pull Request Guidelines
 

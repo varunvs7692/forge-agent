@@ -804,3 +804,77 @@ async def test_best_of_n_resolved_flag_and_failure_mode_not_fooled_by_large_veri
         verifier=_StubVerifier({"failing_a": 600.0, "passing_b": 550.0}),
     )
     assert out_fail.failure_mode == FailureMode.TEST_FAILURE
+
+
+def _assert_valid_github_upload_sarif(sarif: dict[str, Any]) -> None:
+    assert sarif["$schema"] == SARIF_SCHEMA
+    assert sarif["version"] == "2.1.0"
+    runs = sarif["runs"]
+    assert isinstance(runs, list) and len(runs) == 1
+
+    run = runs[0]
+    driver = run["tool"]["driver"]
+    assert driver["name"] == "forge-agent"
+    assert isinstance(driver.get("rules"), list) and len(driver["rules"]) > 0
+    rules = driver["rules"]
+    for rule in rules:
+        assert isinstance(rule["id"], str) and rule["id"].startswith("forge/")
+        assert isinstance(rule["shortDescription"]["text"], str)
+        assert rule["shortDescription"]["text"]
+        assert rule["defaultConfiguration"]["level"] in {"error", "warning", "note"}
+
+    results = run["results"]
+    assert isinstance(results, list) and len(results) > 0
+    for res in results:
+        idx = res["ruleIndex"]
+        assert isinstance(idx, int) and 0 <= idx < len(rules)
+        assert rules[idx]["id"] == res["ruleId"]
+        assert res["level"] in {"error", "warning", "note"}
+        assert isinstance(res["message"]["text"], str) and res["message"]["text"]
+        phys = res["locations"][0]["physicalLocation"]
+        art = phys["artifactLocation"]
+        assert isinstance(art["uri"], str) and art["uri"]
+        assert "\\" not in art["uri"]
+        assert art["uriBaseId"] == "%SRCROOT%"
+        assert phys["region"]["startLine"] >= 1
+
+
+def test_committed_sarif_fixture_meets_upload_sarif_contract(tmp_path: Path) -> None:
+    fixture_dir = ROOT / "tests" / "fixtures" / "sarif_sample"
+    fixture_sarif_path = ROOT / "tests" / "fixtures" / "sample_audit.sarif"
+    assert (fixture_dir / "insecure.py").exists()
+    assert fixture_sarif_path.exists()
+
+    committed = json.loads(fixture_sarif_path.read_text(encoding="utf-8"))
+    _assert_valid_github_upload_sarif(committed)
+
+    from forge_agent.toolkit import audit_workspace
+
+    report = audit_workspace(fixture_dir, include_tests=True)
+    assert report.high_risk_count >= 1
+    generated = audit_report_to_sarif(report)
+    _assert_valid_github_upload_sarif(generated)
+    assert generated["runs"][0]["tool"]["driver"]["rules"] == (
+        committed["runs"][0]["tool"]["driver"]["rules"]
+    )
+    assert generated["runs"][0]["results"] == committed["runs"][0]["results"]
+
+    runner = CliRunner()
+    sarif_out = tmp_path / "fixture_out.sarif"
+    res = runner.invoke(
+        app,
+        [
+            "audit",
+            str(fixture_dir),
+            "--include-tests",
+            "--json",
+            "--sarif-output",
+            str(sarif_out),
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    cli_report = json.loads(res.stdout)
+    assert cli_report["high_risk_count"] == report.high_risk_count
+    cli_sarif = json.loads(sarif_out.read_text(encoding="utf-8"))
+    _assert_valid_github_upload_sarif(cli_sarif)
+    assert cli_sarif["runs"][0]["results"] == committed["runs"][0]["results"]

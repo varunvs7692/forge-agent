@@ -1,0 +1,22 @@
+name: Good First Issue
+description: Starter task for new Forge Agent contributors
+labels: ["good first issue"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Welcome to **Forge Agent**! Please comment on this issue before opening a PR so maintainers can confirm scope and help you get started.
+  - type: textarea
+    id: summary
+    attributes:
+      label: Task Summary
+      description: Concise description of the scoped improvement or grammar/adapter addition.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance Criteria
+      description: Specific files, tests, and checks (`ruff`, `mypy --strict`, `pytest`, `forge audit src --strict`) expected for completion.
+    validations:
+      required: true

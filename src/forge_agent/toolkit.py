@@ -21,7 +21,7 @@ from forge_agent.sandbox.guardrails import (
     find_suspicious_code_pattern_lines,
 )
 
-_TEXT_CODE_SUFFIXES = {".py", ".js", ".jsx", ".ts", ".tsx"}
+_TEXT_CODE_SUFFIXES = {".py", ".js", ".jsx", ".ts", ".tsx", ".go", ".rs", ".java"}
 _CRITICAL_PATTERNS = {"shell_injection_risk", "dynamic_exec", "os_system", "hardcoded_secret"}
 
 

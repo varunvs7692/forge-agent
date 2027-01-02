@@ -3,8 +3,8 @@
 
 ## Verification
 - [ ] `ruff check --no-cache src tests`
-- [ ] `mypy --no-incremental --cache-dir=NUL src tests`
-- [ ] `pytest -m "not slow" -q`
+- [ ] `mypy --no-incremental --cache-dir=/tmp/mypy_forge src tests` (or `$env:TEMP\mypy_forge` on Windows)
+- [ ] `pytest -m "not slow" -p no:cacheprovider -q`
 - [ ] `forge audit src --strict`
 
 ## Checklist

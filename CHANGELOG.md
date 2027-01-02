@@ -4,6 +4,15 @@ All notable changes to **Forge Agent** are documented in this file based on tagg
 
 ## [Unreleased]
 
+### Added
+- Go (`.go`), Rust (`.rs`), and Java (`.java`) Tree-sitter grammars in `retrieval/treesitter_map.py`, `HybridCodeRetriever`, and `audit_workspace` (`_TEXT_CODE_SUFFIXES`), with unit tests in `tests/test_treesitter_polyglot.py`.
+- Non-empty SARIF v2.1.0 fixture (`tests/fixtures/sarif_sample/insecure.py`, `tests/fixtures/sample_audit.sarif`), GitHub Code Scanning `upload-sarif` contract tests, and a CI `dogfood-action` non-empty SARIF assertion step.
+- `.github/ISSUE_TEMPLATE/good_first_issue.yml`, `.github/CODEOWNERS`, and a curated Good First Issues list in `CONTRIBUTING.md`.
+
+### Changed
+- Modularized `cli.py` (extracted `cli_evals.py`), `providers/replay_provider.py` (extracted `replay_rules.py`), and `research/verifier.py` (extracted `verifier_features.py`), keeping all modules `<= 350` lines with full symbol re-exports.
+- Updated `CONTRIBUTING.md` and `.github/pull_request_template.md` with cross-platform cache-free `mypy` instructions.
+
 ## [0.5.0] - 2027-01-02
 
 ### Changed

@@ -5,11 +5,11 @@
 
 ![Live Forge Agent OTel Waterfall, Syntax Diff & Tree-sitter Console](docs/console_agents.png)
 
-An installable **Developer Tool, IDE MCP Server, and Multi-Agent Coding Evaluation Pipeline** built in async Python without heavyweight orchestration wrappers. Plug it into **Cursor, Claude Desktop, VS Code, or Antigravity** (or run from any terminal via `forge`) for **Polyglot Tree-sitter + NetworkX PageRank RepoMaps (`Python/JS/TS/TSX`)**, **Hybrid RRF + BGE/MS-MARCO Bug Localization**, **Static Security & McCabe Complexity Audits (`forge audit --strict`)**, **Sandboxed Git-Worktree Patch Verification**, **Bearer Auth + Rate-Limit + Prometheus `/metrics`**, **OpenTelemetry Tracing**, and **Real `SWE-bench_Lite` + `SecBench` Benchmarks**.
+An installable **Developer Tool, IDE MCP Server, and Multi-Agent Coding Evaluation Pipeline** built in async Python without heavyweight orchestration wrappers. Plug it into **Cursor, Claude Desktop, VS Code, or Antigravity** (or run from any terminal via `forge`) for **Polyglot Tree-sitter + NetworkX PageRank RepoMaps (`Python/JS/TS/TSX/Go/Rust/Java`)**, **Hybrid RRF + BGE/MS-MARCO Bug Localization**, **Static Security & McCabe Complexity Audits (`forge audit --strict`)**, **Sandboxed Git-Worktree Patch Verification**, **Bearer Auth + Rate-Limit + Prometheus `/metrics`**, **OpenTelemetry Tracing**, and **Real `SWE-bench_Lite` + `SecBench` Benchmarks**.
 
 ## Use as a Standalone CLI & IDE MCP Tool
 
-Install directly from GitHub or run ephemerally with `uvx` against **any local Python/JS/TS repository**:
+Install directly from GitHub or run ephemerally with `uvx` against **any local Python/JS/TS/Go/Rust/Java repository**:
 
 ```bash
 pip install git+https://github.com/varunvs7692/forge-agent
@@ -88,7 +88,7 @@ flowchart TD
 ## Production Engineering Highlights
 
 1. **Polyglot Tree-sitter RepoMap, Neural Code Rerank & Call-Graph** ([`retrieval/`](src/forge_agent/retrieval)):
-   - Parses Python, JavaScript, and TypeScript/TSX modules via native C-backed **`tree-sitter`** grammars into cross-file dependency graphs ranked by **NetworkX PageRank** (`forge repo-map .` -> `66 files / 592 cross-file edges`) plus Python `ast` 2-hop upstream caller impact radius ([`call_graph.py`](src/forge_agent/retrieval/call_graph.py)).
+   - Parses Python, JavaScript, TypeScript/TSX, Go, Rust, and Java modules via native C-backed **`tree-sitter`** grammars into cross-file dependency graphs ranked by **NetworkX PageRank** (`forge repo-map .` -> `66 files / 592 cross-file edges`) plus Python `ast` 2-hop upstream caller impact radius ([`call_graph.py`](src/forge_agent/retrieval/call_graph.py)).
    - Fuses **Okapi BM25** + **TF-IDF/SVD** via **Reciprocal Rank Fusion ($k=60$)** + Tree-sitter PageRank, or enables pretrained **`BAAI/bge-small-en-v1.5` + `cross-encoder/ms-marco-MiniLM-L-6-v2`** neural reranking (`RetrievalMode.NEURAL_RERANK`).
    - Packs highest-signal code strictly within `max_context_tokens`.
 2. **Defense-in-Depth Sandbox, AST Critic & Security Benchmark (`SecBench`)** ([`sandbox/`](src/forge_agent/sandbox), [`security_eval.py`](src/forge_agent/evals/security_eval.py)):
