@@ -190,7 +190,7 @@ cd forge-agent
 
 # 1. Lint (`ruff`), strict typecheck (`mypy`), diagnostics, and full test suite (`pytest -v`)
 ruff check src tests
-mypy src
+mypy src tests
 forge doctor
 forge repo-map .
 forge locate "bug description" . --top-k 5
